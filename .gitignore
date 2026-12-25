@@ -1,0 +1,6 @@
+.env
+catalog_*.json
+__pycache__/
+*.pyc
+.venv/
+venv/

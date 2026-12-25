@@ -1,0 +1,7 @@
+sqlalchemy
+pydantic
+langgraph
+langchain-ollama
+langchain-groq
+psycopg2-binary
+pymysql
