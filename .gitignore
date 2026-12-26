@@ -1,6 +1,8 @@
 .env
 catalog_*.json
+sql_cache_*.json
 __pycache__/
 *.pyc
 .venv/
 venv/
+todo.txt

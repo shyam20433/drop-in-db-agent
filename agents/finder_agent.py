@@ -1,0 +1,181 @@
+"""Finder agent: picks relevant tables, handles clarification, and confirms unsure columns."""
+import json
+import re
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from agents.state import AgentState
+from db_utils import structured_llm
+
+
+class FinderResult(BaseModel):
+    """Structured output from the Finder agent."""
+
+    needs_clarification: bool = Field(
+        description="True only if the question cannot be mapped to the tables or is genuinely ambiguous."
+    )
+    clarifying_question: str = Field(
+        default="",
+        description="Short question to ask the user when needs_clarification is true.",
+    )
+    tables: list[str] = Field(
+        default_factory=list,
+        description="Relevant table names from the catalog.",
+    )
+    unsure_columns: list[str] = Field(
+        default_factory=list,
+        description="Optional list of 'table.column' names marked unsure that matter to this question.",
+    )
+
+
+def confirm_column_meaning(cat_file: Path, table_col: str, meaning: str) -> None:
+    """Save a user-confirmed column meaning into the catalog file."""
+    if "." not in table_col or not cat_file.exists():
+        return
+    table, col = table_col.split(".", 1)
+    catalog = json.loads(cat_file.read_text())
+    if table in catalog and col in catalog[table].get("columns", {}):
+        catalog[table]["columns"][col]["meaning"] = meaning.strip()
+        catalog[table]["columns"][col]["sure"] = True
+        catalog[table]["columns"][col]["confirmed"] = True
+        cat_file.write_text(json.dumps(catalog, indent=2))
+
+
+def catalog_summary(catalog: dict) -> str:
+    """Compact summary of all tables, columns, and unsure flags for Finder."""
+    lines = []
+    for table, info in catalog.items():
+        cols = []
+        for cname, cmeta in info.get("columns", {}).items():
+            flag = " [unsure]" if not cmeta.get("sure") and not cmeta.get("confirmed") else ""
+            cols.append(f"{cname}{flag}")
+        lines.append(f"- {table}: {info.get('description', '')} | columns: {', '.join(cols)}")
+    return "\n".join(lines)
+
+
+def format_table_context(catalog: dict, tables: list[str], schema_name: str | None) -> str:
+    """Detailed schema and column meanings for the selected tables."""
+    blocks = []
+    for table in tables:
+        info = catalog.get(table)
+        if not info:
+            continue
+        fq_name = f"{schema_name}.{table}" if schema_name else table
+        col_lines = [
+            f"  - {col_name} ({col_meta.get('type', '')}): {col_meta.get('meaning', '')}"
+            for col_name, col_meta in info.get("columns", {}).items()
+        ]
+        fks = info.get("schema", {}).get("foreign_keys", [])
+        fk_line = f"Foreign keys: {', '.join(fks)}" if fks else "Foreign keys: none"
+        blocks.append(
+            f"Table: {fq_name}\n"
+            f"Description: {info.get('description', '')}\n"
+            f"{fk_line}\n"
+            f"Columns:\n" + "\n".join(col_lines)
+        )
+    return "\n\n".join(blocks)
+
+
+def format_history(history: list[dict]) -> str:
+    """Format recent conversation turns for follow-up questions."""
+    if not history:
+        return ""
+    lines = [
+        f"- Q: {item.get('question', '')} | Tables: {', '.join(item.get('tables', []))} | Rows: {item.get('row_count', 0)}"
+        for item in history[-5:]
+    ]
+    return "Recent conversation:\n" + "\n".join(lines) + "\n\n"
+
+
+def _find_relevant_unsure_column(question: str, catalog: dict, tables: list[str], hinted: list[str]) -> str | None:
+    """Return the first 'table.column' marked unsure that matters to the question."""
+    for item in hinted:
+        if "." in item:
+            t, c = item.split(".", 1)
+            meta = catalog.get(t, {}).get("columns", {}).get(c, {})
+            if meta and not meta.get("sure") and not meta.get("confirmed"):
+                return f"{t}.{c}"
+
+    q_tokens = set(re.findall(r"[a-z0-9]+", question.lower()))
+    for t in tables:
+        for c, meta in catalog.get(t, {}).get("columns", {}).items():
+            if not meta.get("sure") and not meta.get("confirmed"):
+                if set(c.lower().split("_")) & q_tokens:
+                    return f"{t}.{c}"
+    return None
+
+
+def make_finder_node(llm, schema_name: str | None = None):
+    """Create the LangGraph Finder node."""
+    finder_llm = structured_llm(llm, FinderResult)
+
+    def finder_node(state: AgentState) -> dict:
+        catalog = state.get("catalog", {})
+        if not catalog:
+            return {
+                "clarification": "No tables were found in the database catalog.",
+                "selected_tables": [],
+                "table_context": "",
+            }
+
+        prompt = (
+            "You are the Finder agent. Given a user question and a database catalog, "
+            "pick the minimum list of relevant tables needed to answer the question.\n"
+            "Rules:\n"
+            "- Only use exact table names from the catalog.\n"
+            "- Set needs_clarification=true ONLY if the question is genuinely ambiguous "
+            "or refers to concepts not in the catalog; otherwise set needs_clarification=false.\n"
+            "- If any column marked [unsure] is important for answering this question, list it as 'table.column' in unsure_columns.\n\n"
+            f"{format_history(state.get('history', []))}"
+            f"Catalog:\n{catalog_summary(catalog)}\n\n"
+            f"User question: {state['question']}"
+        )
+        result = finder_llm.invoke(prompt)
+        valid_tables = [t for t in result.tables if t in catalog]
+
+        if result.needs_clarification and not valid_tables:
+            return {
+                "clarification": result.clarifying_question or "Could you clarify which data you want to query?",
+                "selected_tables": [],
+                "table_context": "",
+            }
+
+        if not valid_tables:
+            if len(catalog) <= 6:
+                valid_tables = list(catalog.keys())
+            else:
+                return {
+                    "clarification": (
+                        result.clarifying_question
+                        or f"Which tables should I check? Available: {', '.join(catalog.keys())}"
+                    ),
+                    "selected_tables": [],
+                    "table_context": "",
+                }
+
+        unsure_col = _find_relevant_unsure_column(
+            state["question"], catalog, valid_tables, getattr(result, "unsure_columns", [])
+        )
+        if unsure_col:
+            tbl, col = unsure_col.split(".", 1)
+            guess = catalog[tbl]["columns"][col].get("meaning", "unknown")
+            return {
+                "clarification": f"Before I query, what does '{unsure_col}' mean? (current guess: '{guess}')",
+                "pending_column": unsure_col,
+                "selected_tables": valid_tables,
+                "table_context": "",
+            }
+
+        return {
+            "clarification": None,
+            "pending_column": None,
+            "selected_tables": valid_tables,
+            "table_context": format_table_context(catalog, valid_tables, schema_name),
+            "sql": None,
+            "sql_error": None,
+            "retries": 0,
+            "check_retries": 0,
+        }
+
+    return finder_node

@@ -1,0 +1,3 @@
+# Optional drivers for Microsoft SQL Server and Oracle
+pyodbc
+oracledb

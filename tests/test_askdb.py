@@ -1,0 +1,545 @@
+"""Pytest suite for .env discovery, SQL safety, masking, retries, and profiling."""
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
+
+import db_utils
+from agents.finder_agent import FinderResult, confirm_column_meaning
+from agents.profiler_agent import (
+    Column,
+    TableInfo,
+    load_sql_cache,
+    profile,
+    sample_rows,
+    save_confirmed_sql,
+    sql_cache_path,
+)
+from agents.router_agent import RouterResult, ask_multi_db
+from agents.sql_writer_agent import SQLResult
+from agents.state import MAX_RETRIES
+from db_utils import create_ro_engine, databases_from_env, find_database, get_llm, read_env
+from safety import mask_error, mask_sql_literals, validate_read_only_sql
+from workflow import build_workflow
+
+
+# ---------------------------------------------------------------------------
+# 1. .env Discovery & Config Tests
+# ---------------------------------------------------------------------------
+
+def test_read_env_parsing_and_missing_file(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\n"
+        "export DB_HOST='localhost' # inline\n"
+        'DB_NAME="order_db"\n'
+        "DB_PORT=5432 # port\n",
+        encoding="utf-8",
+    )
+    parsed = read_env(env_file)
+    assert parsed["DB_HOST"] == "localhost"
+    assert parsed["DB_NAME"] == "order_db"
+    assert parsed["DB_PORT"] == "5432"
+    assert read_env(tmp_path / "does_not_exist.env") == {}
+
+
+@pytest.mark.parametrize(
+    "content,expected_prefix",
+    [
+        (
+            "DB_CONNECTION=pg\nPG_HOST=127.0.0.1\nPG_PORT=5432\nPG_USER=postgres\nPG_PASSWORD=pw\nPG_DB_NAME=order_db\n",
+            "postgresql://postgres:pw@127.0.0.1:5432/order_db",
+        ),
+        (
+            "DATABASE_URL=mysql://root:pw@localhost:3306/shop\n",
+            "mysql+pymysql://root:pw@localhost:3306/shop",
+        ),
+        (
+            "DB_URL=mariadb://user:pw@localhost:3306/app\n",
+            "mysql+pymysql://user:pw@localhost:3306/app",
+        ),
+        (
+            "MSSQL_HOST=db.local\nMSSQL_PORT=1433\nMSSQL_USER=sa\nMSSQL_PASS=pw\nMSSQL_DATABASE=erp\n",
+            "mssql+pyodbc://sa:pw@db.local:1433/erp",
+        ),
+        (
+            "ORACLE_HOST=ora\nORACLE_PORT=1521\nORACLE_USER=hr\nORACLE_PWD=pw\nORACLE_NAME=orcl\n",
+            "oracle+oracledb://hr:pw@ora:1521/orcl",
+        ),
+    ],
+)
+def test_databases_from_env_dialects(tmp_path, content, expected_prefix):
+    env_file = tmp_path / ".env"
+    env_file.write_text(content, encoding="utf-8")
+    res = databases_from_env(env_file)
+    assert len(res) == 1
+    assert res[0][0] == expected_prefix
+
+
+def test_databases_from_env_sqlite_file(tmp_path):
+    db_file = tmp_path / "local.db"
+    db_file.write_bytes(b"")
+    env_file = tmp_path / ".env"
+    env_file.write_text("SQLITE_FILE=local.db\n", encoding="utf-8")
+    res = databases_from_env(env_file)
+    assert len(res) == 1
+    assert res[0][0] == f"sqlite:///{db_file.resolve().as_posix()}"
+
+
+def test_find_database_priority_and_local_only(tmp_path, monkeypatch):
+    here = tmp_path / "askdb"
+    here.mkdir()
+    local_db = tmp_path / "app.sqlite"
+    local_db.write_bytes(b"")
+    (here / ".env").write_text("PG_HOST=127.0.0.1\nPG_USER=u\nPG_PASSWORD=p\nPG_DB_NAME=mydb\n", encoding="utf-8")
+
+    monkeypatch.setattr(db_utils, "HERE", here)
+    monkeypatch.setattr(db_utils, "PROJECT", tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    url, schema = find_database()
+    assert url == "postgresql://u:p@127.0.0.1/mydb"
+    assert schema is None
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+    url_env, _ = find_database()
+    assert url_env == "sqlite:///:memory:"
+
+    # LOCAL_ONLY=true forces Ollama even with GROQ_API_KEY
+    monkeypatch.setenv("LOCAL_ONLY", "true")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_fake_key")
+    llm = get_llm()
+    assert type(llm).__name__ == "ChatOllama"
+
+
+# ---------------------------------------------------------------------------
+# 2. SQL Safety & Read-Only SQLite Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id, status FROM orders",
+        "SELECT REPLACE(status, 'update', 'done') FROM orders WHERE note = 'delete me'",
+        "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent",
+        "SELECT id FROM orders UNION SELECT id FROM carts",
+    ],
+)
+def test_sqlglot_allows_safe_select(sql):
+    assert validate_read_only_sql(sql, "postgresql") is None
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "",
+        "DROP TABLE orders",
+        "DELETE FROM orders WHERE id = 1",
+        "INSERT INTO orders (id) VALUES (1)",
+        "UPDATE orders SET status = 'x'",
+        "SELECT * INTO backup_orders FROM orders",
+        "SELECT pg_sleep(5)",
+        "SELECT lo_import('/etc/passwd')",
+        "SELECT 1; SELECT 2",
+        "WITH x AS (DELETE FROM orders RETURNING *) SELECT * FROM x",
+    ],
+)
+def test_sqlglot_blocks_unsafe_sql(sql):
+    assert validate_read_only_sql(sql, "postgresql") is not None
+
+
+def test_sqlite_ro_engine_blocks_writes(tmp_path):
+    db_file = tmp_path / "ro.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE items (id INT, name TEXT)"))
+        con.execute(text("INSERT INTO items VALUES (1, 'Book')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    with pytest.raises(OperationalError):
+        with ro.begin() as con:
+            con.execute(text("INSERT INTO items VALUES (2, 'Pen')"))
+    ro.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 3. Masking Tests (Samples, Aliases, SQL Literals, Errors)
+# ---------------------------------------------------------------------------
+
+def test_masking_samples_aliases_literals_and_errors(tmp_path):
+    db_file = tmp_path / "mask.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE users (id INT, customer_name TEXT, phone TEXT, password TEXT, email TEXT)"))
+        con.execute(
+            text("INSERT INTO users VALUES (1, :n, :p, :pw, :em)"),
+            {"n": "Alice", "p": "9876543210", "pw": "s3cr3t", "em": "alice@example.com"},
+        )
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+
+    # sample_rows masks PII + secrets
+    samples = sample_rows(ro, "users")
+    assert samples[0]["customer_name"] == "***"
+    assert samples[0]["phone"] == "***"
+    assert samples[0]["password"] == "***"
+    assert samples[0]["email"] == "***"
+
+    # Literal & error masking
+    masked_sql = mask_sql_literals("SELECT id FROM users WHERE email = 'alice@example.com'", "sqlite")
+    assert "alice@example.com" not in masked_sql
+    assert "***" in masked_sql
+
+    masked_err = mask_error("duplicate key value: Key (email)=(alice@example.com) already exists 'secret'")
+    assert "alice@example.com" not in masked_err
+    assert "'secret'" not in masked_err
+
+    # End-to-end alias tracing: phone AS contact, customer_name AS display_name, password AS secret_code
+    seen_prompts = []
+
+    class FakeLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is TableInfo:
+                        return TableInfo(description="Users", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        return FinderResult(needs_clarification=False, tables=["users"])
+                    if schema is SQLResult:
+                        return SQLResult(
+                            sql="SELECT customer_name AS display_name, phone AS contact, password AS secret_code "
+                            "FROM users WHERE email = 'alice@example.com'"
+                        )
+            return Runner()
+
+        def invoke(self, prompt):
+            seen_prompts.append(prompt)
+            return SimpleNamespace(content="Returned 1 user record.")
+
+    app = build_workflow(FakeLLM(), ro, tmp_path / "cat.json")
+    res = app.invoke({"question": "show alice", "refresh": False})
+    ro.dispose()
+
+    # Terminal shows name, hides password
+    assert res["rows"][0]["display_name"] == "Alice"
+    assert res["rows"][0]["secret_code"] == "***"
+    assert "Alice" in res["answer"]
+    assert "s3cr3t" not in res["answer"]
+
+    # LLM never sees PII, secrets, or SQL string literals
+    for prompt in seen_prompts:
+        assert "Alice" not in prompt
+        assert "9876543210" not in prompt
+        assert "s3cr3t" not in prompt
+        assert "alice@example.com" not in prompt
+
+
+# ---------------------------------------------------------------------------
+# 4. Retries, Incremental Profiling & Schema-Change Detection
+# ---------------------------------------------------------------------------
+
+def test_sql_retry_succeeds_and_exhausts(tmp_path):
+    db_file = tmp_path / "retry.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE orders (id INT, total FLOAT)"))
+        con.execute(text("INSERT INTO orders VALUES (1, 50.0)"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "cat.json"
+
+    attempts = {"n": 0}
+
+    class RetryLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is TableInfo:
+                        return TableInfo(description="Orders", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        return FinderResult(needs_clarification=False, tables=["orders"])
+                    if schema is SQLResult:
+                        attempts["n"] += 1
+                        if attempts["n"] == 1:
+                            return SQLResult(sql="SELECT bad_col FROM orders")
+                        return SQLResult(sql="SELECT COUNT(*) AS cnt FROM orders")
+            return Runner()
+
+        def invoke(self, prompt):
+            return SimpleNamespace(content="Counted 1 order.")
+
+    app = build_workflow(RetryLLM(), ro, cat_file)
+    res = app.invoke({"question": "how many orders?", "refresh": False})
+    assert attempts["n"] == 2
+    assert res["retries"] == 1
+    assert res["rows"] == [{"cnt": 1}]
+
+    # Exhausting MAX_RETRIES
+    class AlwaysFailLLM(RetryLLM):
+        def with_structured_output(self, schema):
+            base = super().with_structured_output(schema)
+
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is SQLResult:
+                        return SQLResult(sql="SELECT missing_col FROM orders")
+                    return base.invoke(prompt)
+
+            return Runner()
+
+    app_fail = build_workflow(AlwaysFailLLM(), ro, cat_file)
+    res_fail = app_fail.invoke({"question": "how many orders?", "refresh": False})
+    ro.dispose()
+    assert res_fail["retries"] == MAX_RETRIES
+    assert res_fail["sql_error"] is not None
+    assert "Could not run query" in res_fail["answer"]
+
+
+def test_incremental_save_and_schema_change_reprofile(tmp_path):
+    db_file = tmp_path / "schema.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE a (id INT)"))
+        con.execute(text("CREATE TABLE b (id INT)"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "cat.json"
+
+    class FlakyLLM:
+        def invoke(_, prompt):
+            if "Table: b" in prompt:
+                raise RuntimeError("boom")
+            return TableInfo(description="Table a", columns=[Column(name="id", meaning="ID", sure=True)])
+
+    cat = profile(ro, FlakyLLM(), cat_file)
+    assert "a" in cat and "b" in cat
+    assert cat["a"]["description"] == "Table a"
+    assert "profiling failed" in cat["b"]["description"]
+
+    # Alter table b and run graph -> only b is re-profiled
+    ro.dispose()
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("ALTER TABLE b ADD COLUMN status TEXT"))
+    rw.dispose()
+
+    profiled = []
+
+    class TrackLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is TableInfo:
+                        profiled.append(prompt.split("Table: ")[1].splitlines()[0])
+                        return TableInfo(description="Table b", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        return FinderResult(needs_clarification=False, tables=["a"])
+                    if schema is SQLResult:
+                        return SQLResult(sql="SELECT COUNT(*) AS cnt FROM a")
+            return Runner()
+
+        def invoke(self, prompt):
+            return SimpleNamespace(content="Done.")
+
+    ro2 = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    app = build_workflow(TrackLLM(), ro2, cat_file)
+    app.invoke({"question": "count a", "refresh": False})
+    ro2.dispose()
+    assert profiled == ["b"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 3: Router, Memory, Result Checker, Column Confirm & SQL Cache
+# ---------------------------------------------------------------------------
+
+def test_multi_db_router_single_and_cross_service(tmp_path):
+
+    db1 = tmp_path / "orders.db"
+    db2 = tmp_path / "payments.db"
+    for path, ddl in [
+        (db1, "CREATE TABLE orders (id INT, total FLOAT); INSERT INTO orders VALUES (1, 100.0);"),
+        (db2, "CREATE TABLE payments (id INT, amount FLOAT); INSERT INTO payments VALUES (1, 100.0);"),
+    ]:
+        rw = create_engine(f"sqlite:///{path.as_posix()}")
+        with rw.begin() as con:
+            for s in ddl.split(";"):
+                if s.strip():
+                    con.execute(text(s))
+        rw.dispose()
+
+    e1 = create_ro_engine(f"sqlite:///{db1.as_posix()}")
+    e2 = create_ro_engine(f"sqlite:///{db2.as_posix()}")
+
+    class MultiLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is RouterResult:
+                        if "across services" in prompt:
+                            return RouterResult(databases=["orders_db", "payments_db"])
+                        return RouterResult(databases=["orders_db"])
+                    if schema is TableInfo:
+                        return TableInfo(description="Table", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        tbl = "orders" if "orders" in prompt else "payments"
+                        return FinderResult(needs_clarification=False, tables=[tbl])
+                    if schema is SQLResult:
+                        if "payments" in prompt:
+                            return SQLResult(sql="SELECT COUNT(*) AS cnt FROM payments")
+                        return SQLResult(sql="SELECT COUNT(*) AS cnt FROM orders")
+                    return None
+            return Runner()
+
+        def invoke(self, _prompt):
+            return SimpleNamespace(content="Counted 1 record.")
+
+    llm = MultiLLM()
+    entries = [
+        {"name": "orders_db", "engine": e1, "schema": None, "cat_file": tmp_path / "cat1.json", "app": build_workflow(llm, e1, tmp_path / "cat1.json")},
+        {"name": "payments_db", "engine": e2, "schema": None, "cat_file": tmp_path / "cat2.json", "app": build_workflow(llm, e2, tmp_path / "cat2.json")},
+    ]
+
+    single = ask_multi_db(llm, entries, "count orders")
+    assert single["database"] == "orders_db"
+    assert single["rows"] == [{"cnt": 1}]
+
+    cross = ask_multi_db(llm, entries, "count across services")
+    assert cross["row_count"] == 2
+    assert {r["_database"] for r in cross["rows"]} == {"orders_db", "payments_db"}
+    e1.dispose()
+    e2.dispose()
+
+
+def test_conversation_memory_and_result_checker(tmp_path):
+    db_file = tmp_path / "mem.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE orders (id INT, total FLOAT)"))
+        con.execute(text("CREATE TABLE order_items (id INT, order_id INT, qty INT)"))
+        con.execute(text("INSERT INTO orders VALUES (1, 100.0)"))
+        con.execute(text("INSERT INTO order_items VALUES (1, 1, 2), (2, 1, 3)"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    seen_history = []
+    sql_calls = {"n": 0}
+
+    class MemCheckLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is TableInfo:
+                        return TableInfo(description="Table", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        if "Recent conversation:" in prompt:
+                            seen_history.append(prompt)
+                        return FinderResult(needs_clarification=False, tables=["orders", "order_items"])
+                    if schema is SQLResult:
+                        sql_calls["n"] += 1
+                        if sql_calls["n"] == 1:
+                            # Triggers Result Checker: JOIN + SUM without GROUP BY
+                            return SQLResult(sql="SELECT SUM(o.total) AS total FROM orders o JOIN order_items oi ON oi.order_id = o.id")
+                        return SQLResult(sql="SELECT SUM(total) AS total FROM orders")
+                    return None
+            return Runner()
+
+        def invoke(self, _prompt):
+            return SimpleNamespace(content="Total is 100.")
+
+    app = build_workflow(MemCheckLLM(), ro, tmp_path / "cat.json")
+    res = app.invoke(
+        {
+            "question": "and last month?",
+            "history": [{"question": "total revenue?", "tables": ["orders"], "row_count": 1}],
+            "refresh": False,
+        }
+    )
+    ro.dispose()
+    assert seen_history, "Expected conversation history in prompt"
+    assert sql_calls["n"] == 2
+    assert res["check_retries"] == 1
+    assert res["rows"] == [{"total": 100.0}]
+
+
+def test_unsure_column_confirm_and_sql_cache_invalidation(tmp_path):
+
+    db_file = tmp_path / "cache.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE orders (id INT, saga_step TEXT)"))
+        con.execute(text("INSERT INTO orders VALUES (1, 'DONE')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "catalog_cache.json"
+    calls = {"sql": 0}
+
+    class ConfirmLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is TableInfo:
+                        return TableInfo(
+                            description="Orders",
+                            columns=[
+                                Column(name="id", meaning="Order ID", sure=True),
+                                Column(name="saga_step", meaning="step", sure=False),
+                            ],
+                        )
+                    if schema is FinderResult:
+                        return FinderResult(
+                            needs_clarification=False,
+                            tables=["orders"],
+                            unsure_columns=["orders.saga_step"],
+                        )
+                    if schema is SQLResult:
+                        calls["sql"] += 1
+                        return SQLResult(sql="SELECT saga_step FROM orders")
+                    return None
+            return Runner()
+
+        def invoke(self, _prompt):
+            return SimpleNamespace(content="Saga step is DONE.")
+
+    app = build_workflow(ConfirmLLM(), ro, cat_file)
+
+    # 1. Asks once about unsure column orders.saga_step
+    r1 = app.invoke({"question": "show saga_step", "refresh": False})
+    assert r1["pending_column"] == "orders.saga_step"
+    assert "saga_step" in r1["clarification"]
+
+    # 2. Save confirmation -> no longer asks, runs SQL
+    confirm_column_meaning(cat_file, "orders.saga_step", "Current saga workflow state")
+    r2 = app.invoke({"question": "show saga_step", "refresh": False})
+    assert r2.get("pending_column") is None
+    assert calls["sql"] == 1
+    assert r2["rows"] == [{"saga_step": "DONE"}]
+
+    # 3. Cache confirmed SQL -> next identical question skips SQL Writer
+    cache_file = sql_cache_path(cat_file)
+    save_confirmed_sql(cache_file, r2["schema_hash"], "show saga_step", ["orders"], r2["sql"])
+    r3 = app.invoke({"question": "show saga_step", "refresh": False})
+    assert r3["from_cache"] is True
+    assert calls["sql"] == 1
+
+    # 4. Schema change drops SQL cache
+    ro.dispose()
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("ALTER TABLE orders ADD COLUMN note TEXT"))
+    rw.dispose()
+
+    ro2 = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    app2 = build_workflow(ConfirmLLM(), ro2, cat_file)
+    r4 = app2.invoke({"question": "show saga_step", "refresh": False})
+    ro2.dispose()
+    assert r4["from_cache"] is False
+    assert calls["sql"] == 2
+    assert load_sql_cache(cache_file, r4["schema_hash"])["entries"] == {}

@@ -5,3 +5,7 @@ langchain-ollama
 langchain-groq
 psycopg2-binary
 pymysql
+sqlglot
+# Optional drivers (install via: pip install -r requirements-optional.txt):
+# pyodbc
+# oracledb
