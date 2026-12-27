@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from agents.state import AgentState
+from agents.state import AgentState, Catalog, HistoryEntry
 from db_utils import structured_llm
 from safety import mask_error
 
@@ -46,7 +46,7 @@ def confirm_column_meaning(cat_file: Path, table_col: str, meaning: str) -> None
         pass
 
 
-def catalog_summary(catalog: dict) -> str:
+def catalog_summary(catalog: Catalog) -> str:
     """Compact summary of all tables, columns, and unsure flags for Finder."""
     lines = []
     for table, info in catalog.items():
@@ -58,7 +58,7 @@ def catalog_summary(catalog: dict) -> str:
     return "\n".join(lines)
 
 
-def format_table_context(catalog: dict, tables: list[str], schema_name: str | None) -> str:
+def format_table_context(catalog: Catalog, tables: list[str], schema_name: str | None) -> str:
     """Detailed schema and column meanings for the selected tables."""
     blocks = []
     for table in tables:
@@ -81,7 +81,7 @@ def format_table_context(catalog: dict, tables: list[str], schema_name: str | No
     return "\n\n".join(blocks)
 
 
-def format_history(history: list[dict]) -> str:
+def format_history(history: list[HistoryEntry]) -> str:
     """Format recent conversation turns for follow-up questions."""
     if not history:
         return ""
@@ -92,7 +92,7 @@ def format_history(history: list[dict]) -> str:
     return "Recent conversation:\n" + "\n".join(lines) + "\n\n"
 
 
-def _find_relevant_unsure_column(question: str, catalog: dict, tables: list[str], hinted: list[str]) -> str | None:
+def _find_relevant_unsure_column(question: str, catalog: Catalog, tables: list[str], hinted: list[str]) -> str | None:
     """Return the first 'table.column' marked unsure that matters to the question."""
     for item in hinted:
         if "." in item:

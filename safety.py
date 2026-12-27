@@ -1,8 +1,12 @@
 """SQL safety validation (sqlglot AST), lineage-based alias tracing, PII placeholders, and masking."""
 import re
+from typing import TYPE_CHECKING
 
 import sqlglot
 from sqlglot import exp, lineage
+
+if TYPE_CHECKING:
+    from agents.state import Catalog
 
 _TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
 
@@ -272,7 +276,7 @@ def sg_dialect(dialect: str | None) -> str | None:
 
 def _check_tables_and_secrets(
     stmt: exp.Expression,
-    catalog: dict | None,
+    catalog: "Catalog | None",
     allowed_schema: str | None,
 ) -> str | None:
     """Enforce catalog-only tables, block system schemas/tables, and block secret columns everywhere."""
@@ -322,7 +326,7 @@ def _check_tables_and_secrets(
 def validate_read_only_sql(
     sql: str,
     dialect: str | None = None,
-    catalog: dict | None = None,
+    catalog: "Catalog | None" = None,
     allowed_schema: str | None = None,
 ) -> str | None:
     """Validate via sqlglot that SQL is a single read-only SELECT on allowed catalog tables with no secrets."""

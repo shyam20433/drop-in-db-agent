@@ -6,7 +6,7 @@ import sqlglot
 from pydantic import BaseModel, Field
 from sqlglot import exp
 
-from agents.state import AgentState, MAX_CHECK_RETRIES
+from agents.state import AgentState, Catalog, MAX_CHECK_RETRIES
 from db_utils import structured_llm
 from safety import mask_sql_literals, sg_dialect
 
@@ -20,7 +20,7 @@ class ResultCheckResult(BaseModel):
     issue: str = Field(default="", description="Short explanation of the issue when ok is false.")
 
 
-def _children_map(catalog: dict | None) -> dict[str, set[str]]:
+def _children_map(catalog: Catalog | None) -> dict[str, set[str]]:
     """Build {parent_table: {child_table, ...}} from catalog foreign keys."""
     children: dict[str, set[str]] = {}
     if not catalog:
@@ -34,7 +34,7 @@ def _children_map(catalog: dict | None) -> dict[str, set[str]]:
     return children
 
 
-def _sum_duplicates_one_to_many(stmt: exp.Select, catalog: dict) -> str | None:
+def _sum_duplicates_one_to_many(stmt: exp.Select, catalog: Catalog) -> str | None:
     """Return an error string if SUM() aggregates a parent table joined to an ungrouped child table."""
     children = _children_map(catalog)
     if not children:
@@ -88,7 +88,7 @@ def check_result_heuristics(
     sql: str,
     row_count: int,
     dialect: str | None = None,
-    catalog: dict | None = None,
+    catalog: Catalog | None = None,
 ) -> str | None:
     """Catch duplicated 1-to-many JOIN totals and case-sensitive empty-result filters."""
     try:

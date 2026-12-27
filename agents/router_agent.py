@@ -4,9 +4,12 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
 from pydantic import BaseModel, Field
+
 from agents.explainer_agent import format_table
 from agents.profiler_agent import read_schema, sql_cache_path
+from agents.state import DbCatalogs, HistoryEntry
 from db_utils import catalog_path, create_ro_engine, structured_llm
 from safety import redact_question_pii, restore_pii
 
@@ -94,7 +97,7 @@ def _invoke_app(app, payload: dict, trace: bool = False, db_label: str | None = 
     return state
 
 
-def route_databases(llm, question: str, db_catalogs: dict[str, dict], trace: bool = False) -> list[str]:
+def route_databases(llm, question: str, db_catalogs: DbCatalogs, trace: bool = False) -> list[str]:
     """Router agent: pick one or more databases relevant to the user's question."""
     if len(db_catalogs) <= 1:
         return list(db_catalogs.keys())
@@ -155,7 +158,7 @@ def ask_multi_db(
     llm,
     db_entries: list[DatabaseTarget | dict],
     question: str,
-    history: list[dict] | None = None,
+    history: list[HistoryEntry] | None = None,
     refresh: bool = False,
     trace: bool = False,
 ) -> dict:
@@ -174,7 +177,7 @@ def ask_multi_db(
             res["pending_cat_file"] = str(_field(entry, "cat_file"))
         return res
 
-    db_catalogs = {}
+    db_catalogs: DbCatalogs = {}
     for entry in db_entries:
         name = _field(entry, "name")
         cat_file = _field(entry, "cat_file")

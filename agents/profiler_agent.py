@@ -7,7 +7,7 @@ from pathlib import Path
 from pydantic import BaseModel
 from sqlalchemy import MetaData, Table, inspect, select
 
-from agents.state import AgentState
+from agents.state import AgentState, Catalog, ColumnMeta, SqlCache, TableCatalog, TableSchema
 from db_utils import SYSTEM_TABLES, catalog_path, create_ro_engine, find_databases, get_llm, structured_llm
 from safety import is_sensitive_column, mask_error, redact_question_pii
 
@@ -27,10 +27,10 @@ class TableInfo(BaseModel):
     columns: list[Column]
 
 
-def read_schema(engine, schema_name: str | None = None) -> dict:
+def read_schema(engine, schema_name: str | None = None) -> dict[str, TableSchema]:
     """Inspect table names, columns, types, and foreign keys."""
     insp = inspect(engine)
-    schema = {}
+    schema: dict[str, TableSchema] = {}
     for table_name in insp.get_table_names(schema=schema_name):
         if table_name.startswith(SYSTEM_TABLES):
             continue
@@ -58,7 +58,7 @@ def sample_rows(engine, table: str, schema_name: str | None = None, limit: int =
         return []
 
 
-def build_profile_prompt(table: str, info: dict, rows: list[dict]) -> str:
+def build_profile_prompt(table: str, info: TableSchema, rows: list[dict]) -> str:
     """Build the LLM prompt for describing one database table."""
     return (
         "Describe this database table. For every column give a short meaning. "
@@ -68,7 +68,11 @@ def build_profile_prompt(table: str, info: dict, rows: list[dict]) -> str:
     )
 
 
-def _build_fallback_table(table_name: str, table_schema: dict, previous_columns: dict) -> dict:
+def _build_fallback_table(
+    table_name: str,
+    table_schema: TableSchema,
+    previous_columns: dict[str, ColumnMeta],
+) -> TableCatalog:
     """Create a minimal catalog entry when profiling a table fails."""
     return {
         "description": f"Table {table_name} (profiling failed)",
@@ -84,10 +88,13 @@ def _build_fallback_table(table_name: str, table_schema: dict, previous_columns:
         "schema": table_schema,
     }
 
-
-def _merge_column_guesses(table_schema: dict, guesses: dict, previous_columns: dict) -> dict:
+def _merge_column_guesses(
+    table_schema: TableSchema,
+    guesses: dict[str, Column],
+    previous_columns: dict[str, ColumnMeta],
+) -> dict[str, ColumnMeta]:
     """Combine LLM column guesses with any previously confirmed column meanings."""
-    columns = {}
+    columns: dict[str, ColumnMeta] = {}
     for col_name, col_type in table_schema["columns"].items():
         if previous_columns.get(col_name, {}).get("confirmed"):
             columns[col_name] = previous_columns[col_name]
@@ -118,11 +125,11 @@ def profile(
     llm,
     catalog_file: Path,
     schema_name: str | None = None,
-    live_schema: dict | None = None,
-) -> dict:
+    live_schema: dict[str, TableSchema] | None = None,
+) -> Catalog:
     """Profile new or changed tables and save the catalog after each table."""
-    existing_catalog = _load_json_dict(catalog_file)
-    updated_catalog = {}
+    existing_catalog: Catalog = _load_json_dict(catalog_file)
+    updated_catalog: Catalog = {}
     schema_map = live_schema if live_schema is not None else read_schema(engine, schema_name)
 
     for table_name, table_schema in schema_map.items():
@@ -157,12 +164,12 @@ def profile(
     return updated_catalog
 
 
-def schema_hash(live_schema: dict) -> str:
+def schema_hash(live_schema: dict[str, TableSchema]) -> str:
     """Return a short deterministic hash of a database schema."""
     return hashlib.sha1(json.dumps(live_schema, sort_keys=True).encode()).hexdigest()[:12]
 
 
-def schema_matches(catalog: dict, live_schema: dict) -> bool:
+def schema_matches(catalog: Catalog, live_schema: dict[str, TableSchema]) -> bool:
     """Return True only if cached catalog tables and schemas match the live database."""
     if set(catalog.keys()) != set(live_schema.keys()):
         return False
@@ -175,7 +182,7 @@ def sql_cache_path(cat_file: Path) -> Path:
     return cat_file.parent / f"sql_cache_{suffix}.json"
 
 
-def load_sql_cache(cache_file: Path, current_schema_hash: str) -> dict:
+def load_sql_cache(cache_file: Path, current_schema_hash: str) -> SqlCache:
     """Load confirmed SQL cache, dropping it automatically if the schema changed."""
     if cache_file.exists():
         try:
