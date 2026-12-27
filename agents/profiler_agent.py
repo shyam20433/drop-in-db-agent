@@ -1,6 +1,7 @@
 """Profiler agent: inspects DB schemas, saves catalogs incrementally, and manages confirmed SQL cache."""
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -8,7 +9,7 @@ from sqlalchemy import MetaData, Table, inspect, select
 
 from agents.state import AgentState
 from db_utils import SYSTEM_TABLES, catalog_path, create_ro_engine, find_databases, get_llm, structured_llm
-from safety import SENSITIVE
+from safety import is_sensitive_column
 
 
 class Column(BaseModel):
@@ -49,7 +50,7 @@ def sample_rows(engine, table: str, schema_name: str | None = None, limit: int =
     with engine.connect() as con:
         rows = con.execute(select(tbl).limit(limit)).mappings().all()
     return [
-        {k: "***" if SENSITIVE.search(k) else str(v)[:60] for k, v in row.items()}
+        {k: "***" if is_sensitive_column(k) else str(v)[:60] for k, v in row.items()}
         for row in rows
     ]
 
@@ -173,18 +174,38 @@ def load_sql_cache(cache_file: Path, current_schema_hash: str) -> dict:
     return {"schema_hash": current_schema_hash, "entries": {}}
 
 
+_RELATIVE_DATE_SQL = re.compile(
+    r"\b(CURRENT_DATE|CURRENT_TIMESTAMP|NOW|GETDATE|SYSDATE|DATE_TRUNC|INTERVAL)\b"
+    r"|DATE(?:TIME)?\s*\(\s*'now'"
+    r"|\b\d{4}-\d{2}(?:-\d{2})?\b",
+    re.I,
+)
+_RELATIVE_DATE_Q = re.compile(
+    r"\b(today|yesterday|tomorrow|last\s+(?:week|month|year)|this\s+(?:week|month|year)|past\s+\d+|ago)\b",
+    re.I,
+)
+
+
+def has_relative_or_hardcoded_date(question: str, sql: str) -> bool:
+    """Return True if the question or SQL uses relative or hardcoded date filters."""
+    return bool(_RELATIVE_DATE_SQL.search(sql or "") or _RELATIVE_DATE_Q.search(question or ""))
+
+
 def save_confirmed_sql(
     cache_file: Path,
     current_schema_hash: str,
     question: str,
     tables: list[str],
     sql: str,
-) -> None:
-    """Persist a user-confirmed SQL query in the cache for the current schema hash."""
+) -> bool:
+    """Persist a user-confirmed SQL query unless it contains relative/hardcoded dates."""
+    if has_relative_or_hardcoded_date(question, sql):
+        return False
     cache = load_sql_cache(cache_file, current_schema_hash)
     key = question.strip().lower()
     cache["entries"][key] = {"question": question, "tables": tables, "sql": sql}
     cache_file.write_text(json.dumps(cache, indent=2))
+    return True
 
 
 def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = None):

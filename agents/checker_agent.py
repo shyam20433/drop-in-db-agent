@@ -1,5 +1,6 @@
-"""Result Checker agent: catches duplicated JOIN totals, bad date filters, and suspicious empty results."""
+"""Result Checker agent: catches duplicated 1-to-many JOIN totals, bad date filters, and suspicious empty results."""
 import json
+import re
 
 import sqlglot
 from pydantic import BaseModel, Field
@@ -9,6 +10,8 @@ from agents.state import AgentState, MAX_CHECK_RETRIES
 from db_utils import structured_llm
 from safety import mask_sql_literals, sg_dialect
 
+_FK_RE = re.compile(r"->\s*([A-Za-z0-9_]+)\[")
+
 
 class ResultCheckResult(BaseModel):
     """Structured output from the Result Checker."""
@@ -17,8 +20,77 @@ class ResultCheckResult(BaseModel):
     issue: str = Field(default="", description="Short explanation of the issue when ok is false.")
 
 
-def check_result_heuristics(sql: str, row_count: int, dialect: str | None = None) -> str | None:
-    """Catch duplicated SUM totals across JOINs and case-sensitive empty-result filters."""
+def _children_map(catalog: dict | None) -> dict[str, set[str]]:
+    """Build {parent_table: {child_table, ...}} from catalog foreign keys."""
+    children: dict[str, set[str]] = {}
+    if not catalog:
+        return children
+    for child_table, meta in catalog.items():
+        for fk in meta.get("schema", {}).get("foreign_keys", []):
+            match = _FK_RE.search(fk)
+            if match:
+                parent_table = match.group(1).lower()
+                children.setdefault(parent_table, set()).add(child_table.lower())
+    return children
+
+
+def _sum_duplicates_one_to_many(stmt: exp.Select, catalog: dict) -> str | None:
+    """Return an error string if SUM() aggregates a parent table joined to an ungrouped child table."""
+    children = _children_map(catalog)
+    if not children:
+        return None
+
+    alias_to_table: dict[str, str] = {}
+    subquery_aliases: set[str] = set()
+    for tbl in stmt.find_all(exp.Table):
+        if tbl.name:
+            tname = tbl.name.lower()
+            alias_to_table[tname] = tname
+            if tbl.alias:
+                alias_to_table[tbl.alias.lower()] = tname
+    for sub in stmt.find_all(exp.Subquery):
+        if sub.alias:
+            subquery_aliases.add(sub.alias.lower())
+
+    tables_in_query = set(alias_to_table.values())
+    for expr in stmt.expressions:
+        if expr.find(exp.Distinct) is not None:
+            continue
+        for sum_node in expr.find_all(exp.Sum):
+            cols = list(sum_node.find_all(exp.Column))
+            for col in cols:
+                sum_table = None
+                if col.table:
+                    t_key = col.table.lower()
+                    if t_key in subquery_aliases:
+                        continue
+                    sum_table = alias_to_table.get(t_key)
+                else:
+                    matches = [
+                        t for t in tables_in_query
+                        if col.name in catalog.get(t, {}).get("columns", {})
+                    ]
+                    if len(matches) == 1:
+                        sum_table = matches[0]
+                if not sum_table:
+                    continue
+                joined_children = children.get(sum_table, set()) & tables_in_query
+                if joined_children:
+                    child_list = ", ".join(sorted(joined_children))
+                    return (
+                        f"SUM() on '{sum_table}' with a 1-to-many JOIN to '{child_list}' "
+                        "may duplicate totals; aggregate in a subquery first."
+                    )
+    return None
+
+
+def check_result_heuristics(
+    sql: str,
+    row_count: int,
+    dialect: str | None = None,
+    catalog: dict | None = None,
+) -> str | None:
+    """Catch duplicated 1-to-many JOIN totals and case-sensitive empty-result filters."""
     try:
         stmt = sqlglot.parse_one(sql, read=sg_dialect(dialect))
     except Exception:
@@ -30,12 +102,16 @@ def check_result_heuristics(sql: str, row_count: int, dialect: str | None = None
             (isinstance(n, exp.Sum) or n.find(exp.Sum) is not None) and n.find(exp.Distinct) is None
             for n in stmt.expressions
         )
-        has_group = stmt.args.get("group") is not None
-        if has_join and has_sum and not has_group:
-            return (
-                "SUM() with a JOIN and no GROUP BY may duplicate totals across 1-to-many rows; "
-                "aggregate in a subquery or add GROUP BY."
-            )
+        if has_join and has_sum:
+            if catalog and _children_map(catalog):
+                dup_msg = _sum_duplicates_one_to_many(stmt, catalog)
+                if dup_msg:
+                    return dup_msg
+            elif stmt.args.get("group") is None:
+                return (
+                    "SUM() with a JOIN and no GROUP BY may duplicate totals across 1-to-many rows; "
+                    "aggregate in a subquery or add GROUP BY."
+                )
 
     if row_count == 0 and stmt.find(exp.Where) is not None:
         where_node = stmt.find(exp.Where)
@@ -58,7 +134,7 @@ def make_result_checker_node(llm, dialect: str):
 
         sql = state.get("sql") or ""
         row_count = state.get("row_count", 0)
-        heuristic_issue = check_result_heuristics(sql, row_count, dialect)
+        heuristic_issue = check_result_heuristics(sql, row_count, dialect, catalog=state.get("catalog"))
         if heuristic_issue:
             return {
                 "sql_error": heuristic_issue,

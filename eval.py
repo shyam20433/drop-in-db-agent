@@ -219,35 +219,36 @@ def run_eval(use_mock: bool = False) -> dict:
         rw.dispose()
 
         engine = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
-        llm = _build_mock_llm() if use_mock else get_llm()
-        app = build_workflow(llm, engine, cat_file)
+        try:
+            llm = _build_mock_llm() if use_mock else get_llm()
+            app = build_workflow(llm, engine, cat_file)
 
-        passed = 0
-        total_retries = 0
-        total_ms = 0.0
+            passed = 0
+            total_retries = 0
+            total_ms = 0.0
 
-        for idx, (question, _tables, expected_sql) in enumerate(EVAL_CASES, 1):
-            with engine.connect() as con:
-                exp_res = con.execute(text(expected_sql))
-                exp_cols = list(exp_res.keys())
-                expected_rows = [dict(zip(exp_cols, r)) for r in exp_res.fetchall()]
+            for idx, (question, _tables, expected_sql) in enumerate(EVAL_CASES, 1):
+                with engine.connect() as con:
+                    exp_res = con.execute(text(expected_sql))
+                    exp_cols = list(exp_res.keys())
+                    expected_rows = [dict(zip(exp_cols, r)) for r in exp_res.fetchall()]
 
-            t0 = time.perf_counter()
-            res = app.invoke({"question": question, "refresh": False})
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            total_ms += elapsed_ms
-            retries = res.get("retries", 0)
-            total_retries += retries
+                t0 = time.perf_counter()
+                res = app.invoke({"question": question, "refresh": False})
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                total_ms += elapsed_ms
+                retries = res.get("retries", 0)
+                total_retries += retries
 
-            actual_norm = _normalize_rows(res.get("rows", []))
-            expected_norm = _normalize_rows(expected_rows)
-            ok = (not res.get("sql_error")) and (actual_norm == expected_norm)
-            if ok:
-                passed += 1
-            status = "PASS" if ok else "FAIL"
-            print(f"[{idx:02d}/30] {status} | retries={retries} | {elapsed_ms:6.1f}ms | {question[:55]}")
-
-        engine.dispose()
+                actual_norm = _normalize_rows(res.get("rows", []))
+                expected_norm = _normalize_rows(expected_rows)
+                ok = (not res.get("sql_error")) and (actual_norm == expected_norm)
+                if ok:
+                    passed += 1
+                status = "PASS" if ok else "FAIL"
+                print(f"[{idx:02d}/30] {status} | retries={retries} | {elapsed_ms:6.1f}ms | {question[:55]}")
+        finally:
+            engine.dispose()
 
     total = len(EVAL_CASES)
     accuracy = (passed / total) * 100.0

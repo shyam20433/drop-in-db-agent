@@ -146,7 +146,11 @@ def ask_multi_db(
     history = history or []
     payload = {"question": question, "history": history, "refresh": refresh}
     if len(db_entries) == 1:
-        return _invoke_app(_field(db_entries[0], "app"), payload, trace=trace)
+        entry = db_entries[0]
+        res = _invoke_app(_field(entry, "app"), payload, trace=trace)
+        if res.get("pending_column"):
+            res["pending_cat_file"] = str(_field(entry, "cat_file"))
+        return res
 
     db_catalogs = {}
     for entry in db_entries:
@@ -162,6 +166,8 @@ def ask_multi_db(
         target = next(e for e in db_entries if _field(e, "name") == picked[0])
         res = _invoke_app(_field(target, "app"), payload, trace=trace, db_label=_field(target, "name"))
         res["database"] = _field(target, "name")
+        if res.get("pending_column"):
+            res["pending_cat_file"] = str(_field(target, "cat_file"))
         return res
 
     results_by_db = [

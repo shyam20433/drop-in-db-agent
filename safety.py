@@ -1,18 +1,23 @@
-"""SQL safety validation (sqlglot AST), alias tracing, and PII/secret masking."""
+"""SQL safety validation (sqlglot AST), lineage-based alias tracing, and PII/secret masking."""
 import re
 
 import sqlglot
-from sqlglot import exp
+from sqlglot import exp, lineage
 
-SECRET_COLUMNS = re.compile(
-    r"pass|pwd|token|secret|otp|cvv|pin|api_?key|private_?key|salt|hash",
-    re.I,
-)
-PII_COLUMNS = re.compile(
-    r"card|phone|mobile|email|aadhaar|pan_|customer_?name|user_?name|full_?name|address|(^|_)name$",
-    re.I,
-)
-SENSITIVE = re.compile(f"{SECRET_COLUMNS.pattern}|{PII_COLUMNS.pattern}", re.I)
+_TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
+
+SECRET_WORDS = {"pass", "password", "passwd", "pwd", "token", "secret", "otp", "cvv", "pin", "salt", "hash"}
+SECRET_COMPOUNDS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key")}
+PII_WORDS = {"card", "phone", "mobile", "email", "aadhaar", "pan", "address"}
+PII_COMPOUNDS = {
+    ("customer", "name"),
+    ("user", "name"),
+    ("full", "name"),
+    ("first", "name"),
+    ("last", "name"),
+    ("card", "number"),
+    ("pan", "number"),
+}
 
 SQLGLOT_DIALECTS = {
     "postgresql": "postgres",
@@ -75,6 +80,33 @@ DANGEROUS_FUNCTIONS = {
 DANGEROUS_PREFIXES = ("PG_ADVISORY_", "DBMS_", "UTL_")
 
 
+def _tokenize_column(name: str) -> list[str]:
+    """Split a column name into lowercase whole-word parts (snake_case & camelCase)."""
+    col = str(name).split(".")[-1]
+    return [tok.lower() for tok in _TOKEN_RE.findall(col)]
+
+
+def is_secret_column(name: str) -> bool:
+    """Return True if column name contains a secret/credential whole-word part."""
+    tokens = _tokenize_column(name)
+    if any(t in SECRET_WORDS for t in tokens):
+        return True
+    return any((tokens[i], tokens[i + 1]) in SECRET_COMPOUNDS for i in range(len(tokens) - 1))
+
+
+def is_pii_column(name: str) -> bool:
+    """Return True if column name contains a PII whole-word part."""
+    tokens = _tokenize_column(name)
+    if any(t in PII_WORDS for t in tokens):
+        return True
+    return any((tokens[i], tokens[i + 1]) in PII_COMPOUNDS for i in range(len(tokens) - 1))
+
+
+def is_sensitive_column(name: str) -> bool:
+    """Return True if column is either a secret or PII."""
+    return is_secret_column(name) or is_pii_column(name)
+
+
 def sg_dialect(dialect: str | None) -> str | None:
     """Map a SQLAlchemy dialect name to its sqlglot dialect name."""
     return SQLGLOT_DIALECTS.get(dialect or "", dialect)
@@ -114,28 +146,65 @@ def validate_read_only_sql(sql: str, dialect: str | None = None) -> str | None:
     return None
 
 
-def trace_sensitive_aliases(sql: str, dialect: str | None = None) -> tuple[set[str], set[str]]:
-    """Trace SELECT output aliases back to source columns for LLM and terminal masking."""
+def trace_sensitive_aliases(
+    sql: str,
+    dialect: str | None = None,
+    output_columns: list[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Use sqlglot.lineage to trace output columns across CTEs/UNIONs; mask uncertain sources from LLM."""
     llm_masked: set[str] = set()
     terminal_masked: set[str] = set()
+    target_dialect = sg_dialect(dialect)
+
     try:
-        statements = [s for s in sqlglot.parse(sql, read=sg_dialect(dialect)) if s is not None]
+        statements = [s for s in sqlglot.parse(sql, read=target_dialect) if s is not None]
     except sqlglot.errors.ParseError:
         return llm_masked, terminal_masked
 
     if len(statements) != 1:
         return llm_masked, terminal_masked
 
-    for select_node in statements[0].find_all(exp.Select):
-        for proj in select_node.expressions:
-            out_name = proj.alias_or_name
-            source_names = [col.name for col in proj.find_all(exp.Column) if col.name]
-            all_names = [n for n in [out_name, *source_names] if n]
-            if any(SECRET_COLUMNS.search(n) for n in all_names) and out_name:
-                terminal_masked.add(out_name.lower())
-                llm_masked.add(out_name.lower())
-            elif any(SENSITIVE.search(n) for n in all_names) and out_name:
-                llm_masked.add(out_name.lower())
+    stmt = statements[0]
+    cols_to_check = list(output_columns or [])
+    if not cols_to_check and isinstance(stmt, (exp.Select, exp.SetOperation)):
+        first_select = stmt if isinstance(stmt, exp.Select) else stmt.find(exp.Select)
+        if first_select:
+            cols_to_check = [p.alias_or_name for p in first_select.expressions if p.alias_or_name]
+
+    for col_name in cols_to_check:
+        if not col_name or col_name == "*":
+            continue
+        col_lower = col_name.lower()
+        if is_secret_column(col_name):
+            terminal_masked.add(col_lower)
+            llm_masked.add(col_lower)
+            continue
+        if is_pii_column(col_name):
+            llm_masked.add(col_lower)
+
+        try:
+            root = lineage.lineage(col_name, stmt, schema=None, dialect=target_dialect)
+        except Exception:
+            # Uncertain source -> mask from LLM
+            llm_masked.add(col_lower)
+            continue
+
+        uncertain = False
+        for node in root.walk():
+            if isinstance(node.expression, exp.Star) or node.name == "*":
+                uncertain = True
+                continue
+            if not node.downstream and isinstance(node.expression, exp.Table):
+                src_col = node.name.split(".")[-1]
+                if not src_col:
+                    uncertain = True
+                elif is_secret_column(src_col):
+                    terminal_masked.add(col_lower)
+                    llm_masked.add(col_lower)
+                elif is_pii_column(src_col):
+                    llm_masked.add(col_lower)
+        if uncertain:
+            llm_masked.add(col_lower)
 
     return llm_masked, terminal_masked
 
@@ -170,11 +239,11 @@ def mask_error(err: str) -> str:
 def serialize_row(row: dict, extra_masked: set[str] | None = None, secrets_only: bool = False) -> dict:
     """Mask sensitive columns and convert values to JSON-safe primitives."""
     extra = extra_masked or set()
-    pattern = SECRET_COLUMNS if secrets_only else SENSITIVE
+    checker = is_secret_column if secrets_only else is_sensitive_column
     out = {}
     for col_name, value in row.items():
         key_str = str(col_name)
-        if key_str.lower() in extra or pattern.search(key_str):
+        if key_str.lower() in extra or checker(key_str):
             out[col_name] = "***"
         elif value is None or isinstance(value, (int, float, bool, str)):
             out[col_name] = value

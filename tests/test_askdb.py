@@ -543,3 +543,182 @@ def test_unsure_column_confirm_and_sql_cache_invalidation(tmp_path):
     assert r4["from_cache"] is False
     assert calls["sql"] == 2
     assert load_sql_cache(cache_file, r4["schema_hash"])["entries"] == {}
+
+
+# ---------------------------------------------------------------------------
+# 6. TDD Failing Tests for Items 1-5
+# ---------------------------------------------------------------------------
+
+def test_word_part_sensitive_matching(tmp_path):
+    from safety import serialize_row
+
+    row = {
+        "shipping_cost": 25.0,
+        "passenger_count": 4,
+        "opinion": "great",
+        "pin": "1234",
+        "user_pin": "5678",
+        "phone": "9876543210",
+    }
+    llm_row = serialize_row(row, secrets_only=False)
+    assert llm_row["shipping_cost"] == 25.0
+    assert llm_row["passenger_count"] == 4
+    assert llm_row["opinion"] == "great"
+    assert llm_row["pin"] == "***"
+    assert llm_row["user_pin"] == "***"
+    assert llm_row["phone"] == "***"
+
+    term_row = serialize_row(row, secrets_only=True)
+    assert term_row["shipping_cost"] == 25.0
+    assert term_row["passenger_count"] == 4
+    assert term_row["opinion"] == "great"
+    assert term_row["pin"] == "***"
+    assert term_row["user_pin"] == "***"
+
+
+def test_masking_union_cte_and_uncertain_lineage(tmp_path):
+    from agents.sql_writer_agent import make_execute_sql_node
+
+    db_file = tmp_path / "lineage.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE users (id INT, phone TEXT, city TEXT)"))
+        con.execute(text("CREATE TABLE restaurants (id INT, name TEXT)"))
+        con.execute(text("INSERT INTO users VALUES (1, '9876543210', 'Chennai')"))
+        con.execute(text("INSERT INTO restaurants VALUES (1, 'Spice Hub')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    exec_node = make_execute_sql_node(ro)
+
+    # 1. CTE column list alias: contact_info -> phone
+    r_cte = exec_node({"sql": "WITH cte(contact_info) AS (SELECT phone FROM users) SELECT contact_info FROM cte"})
+    assert r_cte["llm_rows"][0]["contact_info"] == "***"
+
+    # 2. UNION leak: branch 1 is safe (restaurants.name), branch 2 is sensitive (users.phone)
+    r_union = exec_node({
+        "sql": "SELECT name AS label FROM restaurants UNION ALL SELECT phone AS label FROM users"
+    })
+    assert all(row["label"] == "***" for row in r_union["llm_rows"])
+
+    # 3. Uncertain source via SELECT * in CTE -> mask from LLM
+    r_star = exec_node({"sql": "WITH cte AS (SELECT * FROM users) SELECT city FROM cte"})
+    assert r_star["llm_rows"][0]["city"] == "***"
+    ro.dispose()
+
+
+def test_sum_join_check_only_flags_real_one_to_many():
+    from agents.checker_agent import check_result_heuristics
+
+    catalog = {
+        "orders": {
+            "columns": {"id": {"type": "INT"}, "total_amount": {"type": "FLOAT"}},
+            "schema": {"columns": {"id": "INT", "total_amount": "FLOAT"}, "foreign_keys": []},
+        },
+        "order_items": {
+            "columns": {"id": {"type": "INT"}, "order_id": {"type": "INT"}, "subtotal": {"type": "FLOAT"}},
+            "schema": {
+                "columns": {"id": "INT", "order_id": "INT", "subtotal": "FLOAT"},
+                "foreign_keys": ["['order_id'] -> orders['id']"],
+            },
+        },
+    }
+
+    # Summing the MANY side (order_items.subtotal) is valid -> should NOT flag
+    ok_sql = "SELECT SUM(oi.subtotal) AS rev FROM orders o JOIN order_items oi ON oi.order_id = o.id"
+    assert check_result_heuristics(ok_sql, 1, "sqlite", catalog=catalog) is None
+
+    # Summing the ONE side (orders.total_amount) across a 1-to-many join -> MUST flag
+    dup_sql = "SELECT SUM(o.total_amount) AS rev FROM orders o JOIN order_items oi ON oi.order_id = o.id"
+    assert check_result_heuristics(dup_sql, 1, "sqlite", catalog=catalog) is not None
+
+
+def test_sql_writer_has_today_date_and_no_cache_for_relative_dates(tmp_path):
+    from datetime import date
+    from agents.sql_writer_agent import make_sql_writer_node
+
+    captured = []
+
+    class CaptureLLM:
+        def with_structured_output(self, _schema):
+            class Runner:
+                def invoke(_, prompt):
+                    captured.append(prompt)
+                    return SQLResult(sql="SELECT COUNT(*) FROM orders")
+            return Runner()
+
+    node = make_sql_writer_node(CaptureLLM(), "sqlite")
+    node({"question": "orders today?", "table_context": "Table: orders", "history": []})
+    assert date.today().isoformat() in captured[0]
+
+    # Relative/hardcoded date SQL must not be cached
+    cache_file = tmp_path / "sql_cache_test.json"
+    saved = save_confirmed_sql(
+        cache_file,
+        "hash1",
+        "orders last month?",
+        ["orders"],
+        "SELECT COUNT(*) FROM orders WHERE created_at >= DATE('now', '-1 month')",
+    )
+    assert saved is False
+    assert load_sql_cache(cache_file, "hash1")["entries"] == {}
+
+
+def test_multi_db_column_confirmation_saves_to_correct_db(tmp_path):
+    db1 = tmp_path / "orders.db"
+    db2 = tmp_path / "payments.db"
+    for path, ddl in [
+        (db1, "CREATE TABLE orders (id INT);"),
+        (db2, "CREATE TABLE payments (id INT, saga_step TEXT); INSERT INTO payments VALUES (1, 'PAID');"),
+    ]:
+        rw = create_engine(f"sqlite:///{path.as_posix()}")
+        with rw.begin() as con:
+            for s in ddl.split(";"):
+                if s.strip():
+                    con.execute(text(s))
+        rw.dispose()
+
+    e1 = create_ro_engine(f"sqlite:///{db1.as_posix()}")
+    e2 = create_ro_engine(f"sqlite:///{db2.as_posix()}")
+    cat1 = tmp_path / "cat_orders.json"
+    cat2 = tmp_path / "cat_payments.json"
+
+    class MultiConfirmLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is RouterResult:
+                        return RouterResult(databases=["payments_db"])
+                    if schema is TableInfo:
+                        if "Table: payments" in prompt:
+                            return TableInfo(
+                                description="Payments",
+                                columns=[
+                                    Column(name="id", meaning="ID", sure=True),
+                                    Column(name="saga_step", meaning="step", sure=False),
+                                ],
+                            )
+                        return TableInfo(description="Orders", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        if "payments" in prompt:
+                            return FinderResult(needs_clarification=False, tables=["payments"], unsure_columns=["payments.saga_step"])
+                        return FinderResult(needs_clarification=False, tables=["orders"])
+                    if schema is SQLResult:
+                        return SQLResult(sql="SELECT saga_step FROM payments")
+                    return None
+            return Runner()
+
+        def invoke(self, _prompt):
+            return SimpleNamespace(content="Done.")
+
+    llm = MultiConfirmLLM()
+    entries = [
+        {"name": "orders_db", "engine": e1, "schema": None, "cat_file": cat1, "app": build_workflow(llm, e1, cat1)},
+        {"name": "payments_db", "engine": e2, "schema": None, "cat_file": cat2, "app": build_workflow(llm, e2, cat2)},
+    ]
+
+    res = ask_multi_db(llm, entries, "show payment saga_step")
+    assert res["pending_column"] == "payments.saga_step"
+    assert res["pending_cat_file"] == str(cat2)
+    e1.dispose()
+    e2.dispose()

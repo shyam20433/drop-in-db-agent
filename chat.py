@@ -2,8 +2,10 @@
 import argparse
 import json
 
+from pathlib import Path
+
 from agents.finder_agent import confirm_column_meaning
-from agents.profiler_agent import save_confirmed_sql
+from agents.profiler_agent import has_relative_or_hardcoded_date, save_confirmed_sql
 from agents.router_agent import DatabaseTarget, ask_multi_db, init_database_targets
 from db_utils import find_databases, get_llm
 from workflow import build_workflow
@@ -36,10 +38,12 @@ def _resolve_query(
     targets: list[DatabaseTarget],
     pending_question: str | None,
     pending_column: str | None,
+    pending_cat_file: Path | None,
 ) -> str:
     """Handle pending column confirmation or clarification follow-ups."""
     if pending_column:
-        confirm_column_meaning(targets[0].cat_file, pending_column, user_input)
+        target_cat = pending_cat_file or targets[0].cat_file
+        confirm_column_meaning(target_cat, pending_column, user_input)
         print(f"Saved meaning for {pending_column}.")
         return pending_question or user_input
     if pending_question:
@@ -68,6 +72,7 @@ def main() -> None:
     history: list[dict] = []
     pending_question: str | None = None
     pending_column: str | None = None
+    pending_cat_file: Path | None = None
     last_cacheable: dict | None = None
     force_refresh = args.refresh
     show_trace = True
@@ -88,8 +93,10 @@ def main() -> None:
             break
 
         if last_cacheable and user_input.lower() in {"y", "yes", "/confirm"}:
-            save_confirmed_sql(**last_cacheable)
-            print("Saved query to confirmed SQL cache.")
+            if save_confirmed_sql(**last_cacheable):
+                print("Saved query to confirmed SQL cache.")
+            else:
+                print("Skipped caching (query uses relative or hardcoded dates).")
             last_cacheable = None
             continue
         last_cacheable = None
@@ -110,9 +117,10 @@ def main() -> None:
             print("Next question will re-run the Profiler agent to refresh the catalog.")
             continue
 
-        query = _resolve_query(user_input, targets, pending_question, pending_column)
+        query = _resolve_query(user_input, targets, pending_question, pending_column, pending_cat_file)
         pending_question = None
         pending_column = None
+        pending_cat_file = None
 
         result = ask_multi_db(llm, targets, query, history=history, refresh=force_refresh, trace=show_trace)
         force_refresh = False
@@ -121,6 +129,8 @@ def main() -> None:
         if result.get("clarification"):
             pending_question = query
             pending_column = result.get("pending_column")
+            raw_cat = result.get("pending_cat_file")
+            pending_cat_file = Path(raw_cat) if raw_cat else None
             continue
 
         history.append(
@@ -137,6 +147,7 @@ def main() -> None:
             and not result.get("sql_error")
             and result.get("sql")
             and result.get("schema_hash")
+            and not has_relative_or_hardcoded_date(query, result["sql"])
         ):
             last_cacheable = {
                 "cache_file": targets[0].cache_file,

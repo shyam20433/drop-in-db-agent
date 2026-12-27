@@ -1,4 +1,5 @@
 """SQL Writer agent and read-only SQL executor."""
+from datetime import date
 import re
 
 from pydantic import BaseModel, Field
@@ -46,6 +47,7 @@ def make_sql_writer_node(llm, dialect: str):
 
         prompt = (
             f"You are the SQL Writer agent for a {dialect} database.\n"
+            f"Today's date: {date.today().isoformat()}\n"
             "Write a single read-only SELECT (or WITH ... SELECT) query to answer the question.\n"
             "Rules:\n"
             "- Use ONLY the tables and columns listed below.\n"
@@ -87,13 +89,13 @@ def make_execute_sql_node(engine):
                 "truncated": False,
             }
 
-        llm_masked_cols, terminal_masked_cols = trace_sensitive_aliases(sql, dialect)
         try:
             with engine.connect() as con:
                 result = con.execute(text(sql))
                 cols = list(result.keys())
                 fetched = result.fetchmany(MAX_ROWS + 1)
                 con.rollback()
+            llm_masked_cols, terminal_masked_cols = trace_sensitive_aliases(sql, dialect, output_columns=cols)
             truncated = len(fetched) > MAX_ROWS
             raw_rows = [dict(zip(cols, r)) for r in fetched[:MAX_ROWS]]
             terminal_rows = [
