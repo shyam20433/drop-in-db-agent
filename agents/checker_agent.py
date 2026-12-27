@@ -149,6 +149,8 @@ def make_result_checker_node(llm, dialect: str):
                 "1. Duplicated SUM/totals caused by a 1-to-many JOIN.\n"
                 "2. Wrong date filter or format.\n"
                 "3. Suspiciously empty (0 rows) due to an overly strict filter.\n"
+                "Note: String literals in SQL are intentionally hidden/masked as '***' for privacy—"
+                "do NOT flag '***' placeholders (such as LIKE '***' or = '***') as bugs.\n"
                 "If none of these apply, return ok=true.\n\n"
                 f"Question: {state['question']}\n"
                 f"SQL: {masked_sql}\n"

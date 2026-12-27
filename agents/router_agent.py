@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from agents.explainer_agent import format_table
 from agents.profiler_agent import read_schema, sql_cache_path
 from db_utils import catalog_path, create_ro_engine, structured_llm
+from safety import redact_question_pii, restore_pii
 
 
 class RouterResult(BaseModel):
@@ -144,7 +145,12 @@ def ask_multi_db(
 ) -> dict:
     """Route a question across one or more databases, combining cross-service results in code."""
     history = history or []
-    payload = {"question": question, "history": history, "refresh": refresh}
+    masked_q, pii_map = redact_question_pii(question)
+    masked_history = [
+        {**item, "question": redact_question_pii(item.get("question", ""))[0]}
+        for item in history
+    ]
+    payload = {"question": masked_q, "pii_map": pii_map, "history": masked_history, "refresh": refresh}
     if len(db_entries) == 1:
         entry = db_entries[0]
         res = _invoke_app(_field(entry, "app"), payload, trace=trace)
@@ -161,7 +167,7 @@ def ask_multi_db(
         else:
             db_catalogs[name] = read_schema(_field(entry, "engine"), _field(entry, "schema"))
 
-    picked = route_databases(llm, question, db_catalogs, trace=trace)
+    picked = route_databases(llm, masked_q, db_catalogs, trace=trace)
     if len(picked) == 1:
         target = next(e for e in db_entries if _field(e, "name") == picked[0])
         res = _invoke_app(_field(target, "app"), payload, trace=trace, db_label=_field(target, "name"))

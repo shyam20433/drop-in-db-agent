@@ -9,7 +9,7 @@ from sqlalchemy import MetaData, Table, inspect, select
 
 from agents.state import AgentState
 from db_utils import SYSTEM_TABLES, catalog_path, create_ro_engine, find_databases, get_llm, structured_llm
-from safety import is_sensitive_column
+from safety import is_sensitive_column, redact_question_pii
 
 
 class Column(BaseModel):
@@ -214,6 +214,11 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
     cache_file = sql_cache_path(cat_file)
 
     def profiler_node(state: AgentState) -> dict:
+        pii_map = dict(state.get("pii_map") or {})
+        question = state["question"]
+        if not pii_map:
+            question, pii_map = redact_question_pii(question)
+
         live_schema = read_schema(engine, schema_name)
         current_hash = schema_hash(live_schema)
         cache = load_sql_cache(cache_file, current_hash)
@@ -229,10 +234,12 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
             print("Running Profiler agent to update catalog...")
             catalog = profile(engine, profiler_llm, cat_file, schema_name, live_schema=live_schema)
 
-        q_key = state["question"].strip().lower()
+        q_key = question.strip().lower()
         cached = cache.get("entries", {}).get(q_key)
         if cached and not state.get("refresh"):
             return {
+                "question": question,
+                "pii_map": pii_map,
                 "catalog": catalog,
                 "schema_hash": current_hash,
                 "refresh": False,
@@ -247,6 +254,8 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
             }
 
         return {
+            "question": question,
+            "pii_map": pii_map,
             "catalog": catalog,
             "schema_hash": current_hash,
             "refresh": False,

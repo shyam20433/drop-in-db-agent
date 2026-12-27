@@ -212,7 +212,7 @@ def test_masking_samples_aliases_literals_and_errors(tmp_path):
                         return FinderResult(needs_clarification=False, tables=["users"])
                     if schema is SQLResult:
                         return SQLResult(
-                            sql="SELECT customer_name AS display_name, phone AS contact, password AS secret_code "
+                            sql="SELECT customer_name AS display_name, phone AS contact "
                             "FROM users WHERE email = 'alice@example.com'"
                         )
             return Runner()
@@ -225,11 +225,9 @@ def test_masking_samples_aliases_literals_and_errors(tmp_path):
     res = app.invoke({"question": "show alice", "refresh": False})
     ro.dispose()
 
-    # Terminal shows name, hides password
+    # Terminal shows name, LLM never sees PII or literals
     assert res["rows"][0]["display_name"] == "Alice"
-    assert res["rows"][0]["secret_code"] == "***"
     assert "Alice" in res["answer"]
-    assert "s3cr3t" not in res["answer"]
 
     # LLM never sees PII, secrets, or SQL string literals
     for prompt in seen_prompts:
@@ -722,3 +720,246 @@ def test_multi_db_column_confirmation_saves_to_correct_db(tmp_path):
     assert res["pending_cat_file"] == str(cat2)
     e1.dispose()
     e2.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 7. Security TDD Tests (Failing First)
+# ---------------------------------------------------------------------------
+
+def test_block_secret_columns_everywhere_and_star():
+    catalog = {
+        "users": {
+            "columns": {"id": {"type": "INT"}, "password": {"type": "TEXT"}, "email": {"type": "TEXT"}},
+            "schema": {"columns": {"id": "INT", "password": "TEXT", "email": "TEXT"}, "foreign_keys": []},
+        },
+        "orders": {
+            "columns": {"id": {"type": "INT"}, "user_id": {"type": "INT"}, "total": {"type": "FLOAT"}},
+            "schema": {"columns": {"id": "INT", "user_id": "INT", "total": "FLOAT"}, "foreign_keys": []},
+        },
+    }
+
+    bad_queries = [
+        "SELECT password FROM users",
+        "SELECT id FROM users WHERE password = '123'",
+        "SELECT o.id FROM orders o JOIN users u ON u.password = o.id",
+        "SELECT id FROM users ORDER BY password",
+        "SELECT id, COUNT(*) FROM users GROUP BY id, password HAVING password != ''",
+        "SELECT * FROM users",
+        "SELECT u.* FROM orders o JOIN users u ON u.id = o.user_id",
+    ]
+    for sql in bad_queries:
+        assert validate_read_only_sql(sql, "postgresql", catalog=catalog) is not None, f"Should block: {sql}"
+
+    # SELECT * on a table WITHOUT secret columns is still allowed
+    assert validate_read_only_sql("SELECT * FROM orders", "postgresql", catalog=catalog) is None
+
+
+def test_allow_only_catalog_tables_block_system_and_other_schemas():
+    catalog = {
+        "orders": {
+            "columns": {"id": {"type": "INT"}},
+            "schema": {"columns": {"id": "INT"}, "foreign_keys": []},
+        }
+    }
+
+    assert validate_read_only_sql("SELECT id FROM orders", "postgresql", catalog=catalog) is None
+    assert validate_read_only_sql("SELECT * FROM pg_catalog.pg_tables", "postgresql", catalog=catalog) is not None
+    assert validate_read_only_sql("SELECT * FROM information_schema.tables", "postgresql", catalog=catalog) is not None
+    assert validate_read_only_sql("SELECT * FROM sqlite_master", "sqlite", catalog=catalog) is not None
+    assert validate_read_only_sql("SELECT * FROM other_schema.orders", "postgresql", catalog=catalog, allowed_schema="public") is not None
+    assert validate_read_only_sql("SELECT * FROM secret_table", "postgresql", catalog=catalog) is not None
+
+
+def test_ro_transactions_and_timeout_for_postgres_and_mysql():
+    from agents.sql_writer_agent import make_execute_sql_node
+
+    executed_sqls = []
+
+    class FakeResult:
+        def keys(self):
+            return ["cnt"]
+
+        def fetchmany(self, _n):
+            return [(1,)]
+
+    class FakeConn:
+        def execute(self, stmt):
+            executed_sqls.append(str(stmt))
+            return FakeResult()
+
+        def rollback(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    for dialect_name, expected_ro, expected_timeout in [
+        ("postgresql", "SET TRANSACTION READ ONLY", "statement_timeout"),
+        ("mysql", "SET TRANSACTION READ ONLY", "MAX_EXECUTION_TIME"),
+    ]:
+        executed_sqls.clear()
+        fake_engine = SimpleNamespace(dialect=SimpleNamespace(name=dialect_name), connect=lambda: FakeConn())
+        node = make_execute_sql_node(fake_engine, timeout_ms=5000)
+        res = node({"sql": "SELECT COUNT(*) AS cnt FROM orders", "catalog": {"orders": {"columns": {"id": {"type": "INT"}}}}})
+        assert res["sql_error"] is None
+        assert any(expected_ro in s for s in executed_sqls)
+        assert any(expected_timeout in s for s in executed_sqls)
+
+
+def test_pii_placeholder_masking_and_restore_no_real_value_to_cloud_llm(tmp_path):
+    db_file = tmp_path / "pii.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE users (id INT, full_name TEXT, email TEXT, phone TEXT)"))
+        con.execute(text("INSERT INTO users VALUES (1, 'Alice Smith', 'alice@example.com', '9876543210')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "cat.json"
+    audit_file = tmp_path / "audit.log.jsonl"
+    seen_by_llm = []
+
+    class CloudSpyLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    seen_by_llm.append(prompt)
+                    if schema is TableInfo:
+                        return TableInfo(
+                            description="Users",
+                            columns=[
+                                Column(name="id", meaning="ID", sure=True),
+                                Column(name="full_name", meaning="Name", sure=True),
+                                Column(name="email", meaning="Email", sure=True),
+                                Column(name="phone", meaning="Phone", sure=True),
+                            ],
+                        )
+                    if schema is FinderResult:
+                        return FinderResult(needs_clarification=False, tables=["users"])
+                    if schema is SQLResult:
+                        # LLM uses placeholder from masked question
+                        return SQLResult(sql="SELECT id, full_name FROM users WHERE email = '<EMAIL_1>' AND phone = '<PHONE_1>'")
+                    return None
+            return Runner()
+
+        def invoke(self, prompt):
+            seen_by_llm.append(prompt)
+            return SimpleNamespace(content="Found user <EMAIL_1> (<PHONE_1>).")
+
+    app = build_workflow(CloudSpyLLM(), ro, cat_file, audit_log_path=audit_file)
+    res = app.invoke({
+        "question": "Find user alice@example.com with phone 9876543210",
+        "refresh": False,
+    })
+    ro.dispose()
+
+    # No real email or phone ever reached any LLM call
+    for prompt in seen_by_llm:
+        assert "alice@example.com" not in prompt
+        assert "9876543210" not in prompt
+
+    # Real SQL ran locally and found Alice Smith, and answer restored placeholders locally
+    assert res["row_count"] == 1
+    assert "alice@example.com" in res["answer"]
+    assert "9876543210" in res["answer"]
+
+
+def test_audit_log_records_time_masked_sql_and_row_count(tmp_path):
+    db_file = tmp_path / "audit.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE users (id INT, email TEXT)"))
+        con.execute(text("INSERT INTO users VALUES (1, 'bob@example.com')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    audit_file = tmp_path / "audit.log.jsonl"
+
+    from agents.sql_writer_agent import make_execute_sql_node
+    exec_node = make_execute_sql_node(ro, audit_log_path=audit_file)
+    exec_node({
+        "sql": "SELECT id FROM users WHERE email = 'bob@example.com'",
+        "catalog": {"users": {"columns": {"id": {"type": "INT"}, "email": {"type": "TEXT"}}}},
+    })
+    ro.dispose()
+
+    assert audit_file.exists()
+    import json
+    entry = json.loads(audit_file.read_text().strip())
+    assert "time" in entry
+    assert entry["row_count"] == 1
+    assert "bob@example.com" not in entry["sql"]
+    assert "***" in entry["sql"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Part 1 TDD Tests: Chat Clarification Limit, /new, Commands & Checker Masking
+# ---------------------------------------------------------------------------
+
+def test_chat_one_clarification_round_new_command_and_commands_anytime(tmp_path):
+    from chat import ChatSession
+
+    session = ChatSession(targets=[], show_sql=True, show_trace=True)
+
+    # Simulate first unclear question -> enters pending clarification
+    session.pending_question = "unclear q"
+    session.clarification_rounds = 1
+
+    # Commands work even while clarification is pending, without losing/corrupting state
+    assert session.handle_command("/sql") is True
+    assert session.show_sql is False
+    assert session.handle_command("/trace") is True
+    assert session.show_trace is False
+    assert session.handle_command("/refresh") is True
+    assert session.force_refresh is True
+
+    # /new drops pending clarification
+    assert session.handle_command("/new") is True
+    assert session.pending_question is None
+    assert session.clarification_rounds == 0
+
+    # Only 1 clarification round allowed: 2nd clarification response must reset pending_question
+    q1 = session.prepare_query("second try")
+    assert q1 == "second try"
+    session.record_turn_result(q1, {"clarification": "Still unclear?"})
+    assert session.pending_question == "second try"
+    assert session.clarification_rounds == 1
+
+    q2 = session.prepare_query("clarify once")
+    assert q2 == "second try (Clarification: clarify once)"
+    session.record_turn_result(q2, {"clarification": "Still unclear again?"})
+    assert session.pending_question is None
+    assert session.clarification_rounds == 0
+
+
+def test_result_checker_prompt_explains_masked_literals():
+    from agents.checker_agent import ResultCheckResult, make_result_checker_node
+
+    seen_prompts = []
+
+    class CheckerSpyLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    seen_prompts.append(prompt)
+                    if "masked" in prompt.lower() or "hidden" in prompt.lower():
+                        return ResultCheckResult(ok=True)
+                    return ResultCheckResult(ok=False, issue="Saw '***' instead of literal")
+            return Runner()
+
+    node = make_result_checker_node(CheckerSpyLLM(), "sqlite")
+    res = node({
+        "question": "find owner",
+        "sql": "SELECT id FROM users WHERE LOWER(role) LIKE '%owner%'",
+        "row_count": 1,
+        "llm_rows": [{"id": 1}],
+        "check_retries": 0,
+        "from_cache": False,
+        "catalog": {"users": {"columns": {"id": {"type": "INT"}, "role": {"type": "TEXT"}}, "schema": {"foreign_keys": []}}},
+    })
+    assert seen_prompts
+    assert "masked" in seen_prompts[0].lower() or "hidden" in seen_prompts[0].lower()
+    assert res == {}

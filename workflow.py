@@ -11,7 +11,14 @@ from agents.sql_writer_agent import make_execute_sql_node, make_sql_writer_node
 from agents.state import AgentState, MAX_RETRIES
 
 
-def build_workflow(llm, engine, cat_file: Path, schema_name: str | None = None):
+def build_workflow(
+    llm,
+    engine,
+    cat_file: Path,
+    schema_name: str | None = None,
+    timeout_ms: int = 5000,
+    audit_log_path: Path | None = None,
+):
     """Build and compile the LangGraph multi-agent workflow for one database."""
     dialect = engine.dialect.name
 
@@ -33,7 +40,15 @@ def build_workflow(llm, engine, cat_file: Path, schema_name: str | None = None):
     graph.add_node("profiler", make_profiler_node(llm, engine, cat_file, schema_name))
     graph.add_node("finder", make_finder_node(llm, schema_name))
     graph.add_node("sql_writer", make_sql_writer_node(llm, dialect))
-    graph.add_node("execute_sql", make_execute_sql_node(engine))
+    graph.add_node(
+        "execute_sql",
+        make_execute_sql_node(
+            engine,
+            schema_name=schema_name,
+            timeout_ms=timeout_ms,
+            audit_log_path=audit_log_path,
+        ),
+    )
     graph.add_node("result_checker", make_result_checker_node(llm, dialect))
     graph.add_node("explainer", make_explainer_node(llm, dialect))
 

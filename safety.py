@@ -1,4 +1,4 @@
-"""SQL safety validation (sqlglot AST), lineage-based alias tracing, and PII/secret masking."""
+"""SQL safety validation (sqlglot AST), lineage-based alias tracing, PII placeholders, and masking."""
 import re
 
 import sqlglot
@@ -17,6 +17,29 @@ PII_COMPOUNDS = {
     ("last", "name"),
     ("card", "number"),
     ("pan", "number"),
+}
+
+SYSTEM_TABLE_PREFIXES = ("adonis_", "knex_", "django_", "flyway_", "_prisma", "sqlite_", "pg_")
+SYSTEM_TABLES_EXACT = {
+    "pg_catalog",
+    "pg_tables",
+    "pg_user",
+    "pg_shadow",
+    "pg_roles",
+    "pg_stat_activity",
+    "sqlite_master",
+    "sqlite_schema",
+    "sqlite_temp_master",
+}
+SYSTEM_SCHEMAS = {
+    "pg_catalog",
+    "information_schema",
+    "mysql",
+    "performance_schema",
+    "sys",
+    "msdb",
+    "master",
+    "tempdb",
 }
 
 SQLGLOT_DIALECTS = {
@@ -79,6 +102,10 @@ DANGEROUS_FUNCTIONS = {
 
 DANGEROUS_PREFIXES = ("PG_ADVISORY_", "DBMS_", "UTL_")
 
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_DATE_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)")
+
 
 def _tokenize_column(name: str) -> list[str]:
     """Split a column name into lowercase whole-word parts (snake_case & camelCase)."""
@@ -107,13 +134,109 @@ def is_sensitive_column(name: str) -> bool:
     return is_secret_column(name) or is_pii_column(name)
 
 
+def redact_question_pii(question: str, known_pii: list[str] | None = None) -> tuple[str, dict[str, str]]:
+    """Replace emails, phone numbers, and known PII values with in-memory placeholders."""
+    pii_map: dict[str, str] = {}
+    masked = question
+
+    def _add(prefix: str, real_val: str) -> str:
+        for placeholder, existing in pii_map.items():
+            if existing == real_val:
+                return placeholder
+        idx = sum(1 for k in pii_map if k.startswith(f"<{prefix}_")) + 1
+        placeholder = f"<{prefix}_{idx}>"
+        pii_map[placeholder] = real_val
+        return placeholder
+
+    masked = _EMAIL_RE.sub(lambda m: _add("EMAIL", m.group(0)), masked)
+
+    def _phone_sub(match: re.Match) -> str:
+        val = match.group(0)
+        if _DATE_ISO_RE.match(val.strip()):
+            return val
+        digits = sum(c.isdigit() for c in val)
+        if digits < 8:
+            return val
+        return _add("PHONE", val)
+
+    masked = _PHONE_RE.sub(_phone_sub, masked)
+
+    for item in sorted((p for p in (known_pii or []) if p), key=len, reverse=True):
+        pattern = re.compile(re.escape(item), re.I)
+        masked = pattern.sub(lambda m: _add("PII", m.group(0)), masked)
+
+    return masked, pii_map
+
+
+def restore_pii(text: str, pii_map: dict[str, str] | None) -> str:
+    """Restore in-memory PII placeholders back to real values locally."""
+    if not text or not pii_map:
+        return text
+    restored = text
+    for placeholder, real_val in pii_map.items():
+        restored = restored.replace(placeholder, real_val)
+    return restored
+
+
 def sg_dialect(dialect: str | None) -> str | None:
     """Map a SQLAlchemy dialect name to its sqlglot dialect name."""
     return SQLGLOT_DIALECTS.get(dialect or "", dialect)
 
 
-def validate_read_only_sql(sql: str, dialect: str | None = None) -> str | None:
-    """Validate via sqlglot that SQL is a single read-only SELECT without SELECT INTO or dangerous functions."""
+def _check_tables_and_secrets(
+    stmt: exp.Expression,
+    catalog: dict | None,
+    allowed_schema: str | None,
+) -> str | None:
+    """Enforce catalog-only tables, block system schemas/tables, and block secret columns everywhere."""
+    cte_names = {cte.alias_or_name.lower() for cte in stmt.find_all(exp.CTE) if cte.alias_or_name}
+    allowed_tables = {k.lower(): k for k in catalog.keys()} if catalog is not None else None
+    alias_to_table: dict[str, str] = {}
+    referenced_tables: list[str] = []
+
+    for tbl in stmt.find_all(exp.Table):
+        tname = (tbl.name or "").lower()
+        tschema = (tbl.db or "").lower()
+        if tschema in SYSTEM_SCHEMAS:
+            return f"Access to system schema '{tbl.db}' is not allowed."
+        if tschema and (allowed_schema is None or tschema != allowed_schema.lower()):
+            return f"Access to schema '{tbl.db}' is not allowed."
+        if not tschema and tname in cte_names:
+            continue
+        if tname in SYSTEM_TABLES_EXACT or tname.startswith(SYSTEM_TABLE_PREFIXES):
+            return f"Access to system table '{tbl.name}' is not allowed."
+        if allowed_tables is not None and tname not in allowed_tables:
+            return f"Table '{tbl.name}' is not in the allowed catalog."
+        referenced_tables.append(tname)
+        alias_to_table[tname] = tname
+        if tbl.alias:
+            alias_to_table[tbl.alias.lower()] = tname
+
+    for col in stmt.find_all(exp.Column):
+        if col.name and is_secret_column(col.name):
+            return f"Access to secret column '{col.name}' is not allowed."
+
+    if catalog is not None and allowed_tables is not None:
+        for star in stmt.find_all(exp.Star):
+            star_tbl = alias_to_table.get(star.table.lower()) if getattr(star, "table", None) else None
+            tables_to_check = [star_tbl] if star_tbl else referenced_tables
+            for tname in tables_to_check:
+                cat_key = allowed_tables.get(tname)
+                if not cat_key:
+                    continue
+                for col_name in catalog[cat_key].get("columns", {}):
+                    if is_secret_column(col_name):
+                        return f"SELECT * is not allowed on table '{cat_key}' containing secret column '{col_name}'."
+    return None
+
+
+def validate_read_only_sql(
+    sql: str,
+    dialect: str | None = None,
+    catalog: dict | None = None,
+    allowed_schema: str | None = None,
+) -> str | None:
+    """Validate via sqlglot that SQL is a single read-only SELECT on allowed catalog tables with no secrets."""
     if not sql or not sql.strip():
         return "Empty SQL query generated."
 
@@ -143,7 +266,7 @@ def validate_read_only_sql(sql: str, dialect: str | None = None) -> str | None:
             if fname in DANGEROUS_FUNCTIONS or fname.startswith(DANGEROUS_PREFIXES):
                 return f"Function '{fname}' is not allowed."
 
-    return None
+    return _check_tables_and_secrets(stmt, catalog=catalog, allowed_schema=allowed_schema)
 
 
 def trace_sensitive_aliases(
@@ -185,7 +308,6 @@ def trace_sensitive_aliases(
         try:
             root = lineage.lineage(col_name, stmt, schema=None, dialect=target_dialect)
         except Exception:
-            # Uncertain source -> mask from LLM
             llm_masked.add(col_lower)
             continue
 

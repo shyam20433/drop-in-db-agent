@@ -10,6 +10,7 @@ class AgentState(TypedDict):
     """Shared state passed across all LangGraph nodes."""
 
     question: str
+    pii_map: dict[str, str]
     refresh: bool
     history: list[dict]
     catalog: dict

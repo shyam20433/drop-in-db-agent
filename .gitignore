@@ -1,6 +1,7 @@
 .env
 catalog_*.json
 sql_cache_*.json
+audit.log*
 __pycache__/
 *.pyc
 .venv/

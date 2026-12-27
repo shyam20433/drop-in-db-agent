@@ -3,7 +3,7 @@ import json
 import re
 
 from agents.state import AgentState, MAX_ROWS
-from safety import mask_error, mask_sql_literals
+from safety import mask_error, mask_sql_literals, restore_pii
 
 
 def format_cell(value) -> str:
@@ -47,7 +47,7 @@ def make_explainer_node(llm, dialect: str):
             )
             response = llm.invoke(prompt)
             content = (response.content if hasattr(response, "content") else str(response)).strip()
-            return {"answer": f"Could not run query:\n{content}"}
+            return {"answer": restore_pii(f"Could not run query:\n{content}", state.get("pii_map"))}
 
         if state.get("row_count", 0) == 0:
             return {"answer": f"No matching records were found in {', '.join(state.get('selected_tables', []))}."}
@@ -67,7 +67,7 @@ def make_explainer_node(llm, dialect: str):
             f"Results:\n{rows_json}"
         )
         response = llm.invoke(prompt)
-        summary = (response.content if hasattr(response, "content") else str(response)).strip()
+        summary = restore_pii((response.content if hasattr(response, "content") else str(response)).strip(), state.get("pii_map"))
 
         rows = state.get("rows", [])
         columns = state.get("columns", [])
