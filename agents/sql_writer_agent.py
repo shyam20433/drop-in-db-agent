@@ -99,8 +99,16 @@ def make_sql_writer_node(llm, dialect: str):
             f"Schema:\n{state['table_context']}\n\n"
             f"Question: {state['question']}"
         )
-        result = sql_llm.invoke(prompt)
-        return {"sql": clean_sql(result.sql), "from_cache": False}
+        try:
+            result = sql_llm.invoke(prompt)
+            return {"sql": clean_sql(result.sql), "from_cache": False}
+        except Exception as exc:
+            return {
+                "sql": "",
+                "sql_error": f"SQL generation failed: {mask_error(str(exc).splitlines()[0])}",
+                "retries": state.get("retries", 0) + 1,
+                "from_cache": False,
+            }
 
     return sql_writer_node
 

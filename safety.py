@@ -6,9 +6,57 @@ from sqlglot import exp, lineage
 
 _TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
 
-SECRET_WORDS = {"pass", "password", "passwd", "pwd", "token", "secret", "otp", "cvv", "pin", "salt", "hash"}
+SECRET_WORDS = {
+    "pass",
+    "password",
+    "passwords",
+    "passwordhash",
+    "passwd",
+    "passwdhash",
+    "pwd",
+    "token",
+    "tokens",
+    "secret",
+    "secrets",
+    "otp",
+    "otps",
+    "cvv",
+    "pin",
+    "pins",
+    "salt",
+    "hash",
+    "hashes",
+    "apikey",
+    "apisecret",
+    "privatekey",
+    "accesskey",
+    "secretkey",
+}
 SECRET_COMPOUNDS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key")}
-PII_WORDS = {"card", "phone", "mobile", "email", "aadhaar", "pan", "address"}
+PII_WORDS = {
+    "card",
+    "cards",
+    "phone",
+    "phones",
+    "phonenumber",
+    "phonenumbers",
+    "mobile",
+    "mobiles",
+    "mobilenumber",
+    "email",
+    "emails",
+    "aadhaar",
+    "pan",
+    "address",
+    "addresses",
+    "username",
+    "usernames",
+    "fullname",
+    "fullnames",
+    "customername",
+    "firstname",
+    "lastname",
+}
 PII_COMPOUNDS = {
     ("customer", "name"),
     ("user", "name"),
@@ -17,6 +65,33 @@ PII_COMPOUNDS = {
     ("last", "name"),
     ("card", "number"),
     ("pan", "number"),
+}
+PEOPLE_TABLES = {
+    "user",
+    "users",
+    "customer",
+    "customers",
+    "employee",
+    "employees",
+    "staff",
+    "person",
+    "people",
+    "member",
+    "members",
+    "patient",
+    "patients",
+    "student",
+    "students",
+    "driver",
+    "drivers",
+    "owner",
+    "owners",
+    "account",
+    "accounts",
+    "profile",
+    "profiles",
+    "contact",
+    "contacts",
 }
 
 SYSTEM_TABLE_PREFIXES = ("adonis_", "knex_", "django_", "flyway_", "_prisma", "sqlite_", "pg_")
@@ -121,17 +196,29 @@ def is_secret_column(name: str) -> bool:
     return any((tokens[i], tokens[i + 1]) in SECRET_COMPOUNDS for i in range(len(tokens) - 1))
 
 
-def is_pii_column(name: str) -> bool:
-    """Return True if column name contains a PII whole-word part."""
+def is_people_table(table_name: str | None) -> bool:
+    """Return True if table_name represents people (users, customers, employees, etc.)."""
+    if not table_name:
+        return False
+    tokens = _tokenize_column(table_name)
+    return table_name.lower() in PEOPLE_TABLES or any(t in PEOPLE_TABLES for t in tokens)
+
+
+def is_pii_column(name: str, table_name: str | None = None) -> bool:
+    """Return True if column name contains a PII whole-word part (or 'name' on a people table)."""
     tokens = _tokenize_column(name)
     if any(t in PII_WORDS for t in tokens):
         return True
-    return any((tokens[i], tokens[i + 1]) in PII_COMPOUNDS for i in range(len(tokens) - 1))
+    if any((tokens[i], tokens[i + 1]) in PII_COMPOUNDS for i in range(len(tokens) - 1)):
+        return True
+    if tokens == ["name"] and is_people_table(table_name):
+        return True
+    return False
 
 
-def is_sensitive_column(name: str) -> bool:
+def is_sensitive_column(name: str, table_name: str | None = None) -> bool:
     """Return True if column is either a secret or PII."""
-    return is_secret_column(name) or is_pii_column(name)
+    return is_secret_column(name) or is_pii_column(name, table_name=table_name)
 
 
 def redact_question_pii(question: str, known_pii: list[str] | None = None) -> tuple[str, dict[str, str]]:
@@ -218,6 +305,8 @@ def _check_tables_and_secrets(
 
     if catalog is not None and allowed_tables is not None:
         for star in stmt.find_all(exp.Star):
+            if isinstance(star.parent, exp.Count):
+                continue
             star_tbl = alias_to_table.get(star.table.lower()) if getattr(star, "table", None) else None
             tables_to_check = [star_tbl] if star_tbl else referenced_tables
             for tname in tables_to_check:
@@ -318,12 +407,13 @@ def trace_sensitive_aliases(
                 continue
             if not node.downstream and isinstance(node.expression, exp.Table):
                 src_col = node.name.split(".")[-1]
+                src_table = node.expression.name
                 if not src_col:
                     uncertain = True
                 elif is_secret_column(src_col):
                     terminal_masked.add(col_lower)
                     llm_masked.add(col_lower)
-                elif is_pii_column(src_col):
+                elif is_pii_column(src_col, table_name=src_table):
                     llm_masked.add(col_lower)
         if uncertain:
             llm_masked.add(col_lower)

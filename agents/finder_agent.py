@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from agents.state import AgentState
 from db_utils import structured_llm
+from safety import mask_error
 
 
 class FinderResult(BaseModel):
@@ -34,12 +35,15 @@ def confirm_column_meaning(cat_file: Path, table_col: str, meaning: str) -> None
     if "." not in table_col or not cat_file.exists():
         return
     table, col = table_col.split(".", 1)
-    catalog = json.loads(cat_file.read_text())
-    if table in catalog and col in catalog[table].get("columns", {}):
-        catalog[table]["columns"][col]["meaning"] = meaning.strip()
-        catalog[table]["columns"][col]["sure"] = True
-        catalog[table]["columns"][col]["confirmed"] = True
-        cat_file.write_text(json.dumps(catalog, indent=2))
+    try:
+        catalog = json.loads(cat_file.read_text())
+        if table in catalog and col in catalog[table].get("columns", {}):
+            catalog[table]["columns"][col]["meaning"] = meaning.strip()
+            catalog[table]["columns"][col]["sure"] = True
+            catalog[table]["columns"][col]["confirmed"] = True
+            cat_file.write_text(json.dumps(catalog, indent=2))
+    except (OSError, json.JSONDecodeError):
+        pass
 
 
 def catalog_summary(catalog: dict) -> str:
@@ -131,7 +135,15 @@ def make_finder_node(llm, schema_name: str | None = None):
             f"Catalog:\n{catalog_summary(catalog)}\n\n"
             f"User question: {state['question']}"
         )
-        result = finder_llm.invoke(prompt)
+        try:
+            result = finder_llm.invoke(prompt)
+        except Exception as exc:
+            err = mask_error(str(exc).splitlines()[0])
+            return {
+                "clarification": f"Could not analyze question ({err}). Please try again.",
+                "selected_tables": [],
+                "table_context": "",
+            }
         valid_tables = [t for t in result.tables if t in catalog]
 
         if result.needs_clarification and not valid_tables:

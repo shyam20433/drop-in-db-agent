@@ -1,11 +1,10 @@
 """Multi-database Router agent: selects databases and combines cross-service results."""
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
 from pydantic import BaseModel, Field
-
 from agents.explainer_agent import format_table
 from agents.profiler_agent import read_schema, sql_cache_path
 from db_utils import catalog_path, create_ro_engine, structured_llm
@@ -66,14 +65,28 @@ def _print_node_update(node_name: str, update: dict, prefix: str = "") -> None:
         print(f"{prefix}Explainer Agent : formatted final answer")
 
 
+def _langsmith_run_config(db_label: str | None = None) -> dict:
+    """Attach agent_id, environment, and database metadata for LangSmith traces."""
+    metadata = {}
+    if os.getenv("LANGSMITH_AGENT_ID"):
+        metadata["agent_id"] = os.getenv("LANGSMITH_AGENT_ID")
+    if os.getenv("LANGSMITH_AGENT_ENVIRONMENT"):
+        metadata["environment"] = os.getenv("LANGSMITH_AGENT_ENVIRONMENT")
+    if db_label:
+        metadata["database"] = db_label
+    return {"run_name": os.getenv("LANGSMITH_AGENT_ID", "ask-db"), "metadata": metadata} if metadata else {}
+
+
 def _invoke_app(app, payload: dict, trace: bool = False, db_label: str | None = None) -> dict:
     """Run a compiled LangGraph app, optionally streaming per-agent results to the terminal."""
+    run_config = _langsmith_run_config(db_label=db_label)
     if not trace:
-        return app.invoke(payload)
+        return app.invoke(payload, config=run_config) if run_config else app.invoke(payload)
 
     state = dict(payload)
     prefix = f"[{db_label}] " if db_label else ""
-    for event in app.stream(payload, stream_mode="updates"):
+    stream_iter = app.stream(payload, config=run_config, stream_mode="updates") if run_config else app.stream(payload, stream_mode="updates")
+    for event in stream_iter:
         for node_name, update in event.items():
             _print_node_update(node_name, update, prefix=prefix)
             if isinstance(update, dict):
@@ -96,8 +109,11 @@ def route_databases(llm, question: str, db_catalogs: dict[str, dict], trace: boo
         "Pick multiple databases ONLY if the question spans multiple services.\n\n"
         f"Databases:\n" + "\n".join(db_lines) + f"\n\nQuestion: {question}"
     )
-    res = router_llm.invoke(prompt)
-    picked = [d for d in res.databases if d in db_catalogs] or list(db_catalogs.keys())
+    try:
+        res = router_llm.invoke(prompt)
+        picked = [d for d in res.databases if d in db_catalogs] or list(db_catalogs.keys())
+    except Exception:
+        picked = list(db_catalogs.keys())
     if trace:
         print(f"Router Agent    : selected database(s) [{', '.join(picked)}]")
     return picked
@@ -162,10 +178,13 @@ def ask_multi_db(
     for entry in db_entries:
         name = _field(entry, "name")
         cat_file = _field(entry, "cat_file")
-        if cat_file.exists():
-            db_catalogs[name] = json.loads(cat_file.read_text())
-        else:
-            db_catalogs[name] = read_schema(_field(entry, "engine"), _field(entry, "schema"))
+        try:
+            if cat_file.exists():
+                db_catalogs[name] = json.loads(cat_file.read_text())
+            else:
+                db_catalogs[name] = read_schema(_field(entry, "engine"), _field(entry, "schema"))
+        except Exception:
+            db_catalogs[name] = {}
 
     picked = route_databases(llm, masked_q, db_catalogs, trace=trace)
     if len(picked) == 1:
@@ -195,17 +214,22 @@ def init_database_targets(llm, db_infos: list[dict], graph_builder) -> list[Data
     """Create read-only engines and compiled LangGraph apps for all discovered databases."""
     targets: list[DatabaseTarget] = []
     for info in db_infos:
-        engine = create_ro_engine(info["url"])
-        cat_file = catalog_path(info["url"], info["schema"])
-        print(f"Database [{info['name']}]:", engine.url.render_as_string(hide_password=True))
-        targets.append(
-            DatabaseTarget(
-                name=info["name"],
-                engine=engine,
-                schema=info["schema"],
-                cat_file=cat_file,
-                cache_file=sql_cache_path(cat_file),
-                app=graph_builder(llm, engine, cat_file, info["schema"]),
+        try:
+            engine = create_ro_engine(info["url"])
+            cat_file = catalog_path(info["url"], info["schema"])
+            print(f"Database [{info['name']}]:", engine.url.render_as_string(hide_password=True))
+            targets.append(
+                DatabaseTarget(
+                    name=info["name"],
+                    engine=engine,
+                    schema=info["schema"],
+                    cat_file=cat_file,
+                    cache_file=sql_cache_path(cat_file),
+                    app=graph_builder(llm, engine, cat_file, info["schema"]),
+                )
             )
-        )
+        except Exception as exc:
+            print(f"warn     Skipping database [{info.get('name', 'unknown')}]: {str(exc).splitlines()[0][:120]}")
+    if not targets:
+        raise SystemExit("No usable databases could be initialized.")
     return targets

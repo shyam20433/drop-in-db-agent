@@ -54,6 +54,7 @@ macOS / Linux:
 ### Configuration (`.env`)
 - Put `.env` in this folder or the parent project folder (for microservices, put only `GROQ_API_KEY` or `LOCAL_ONLY=true` here so all service `.env` files are scanned).
 - Set `GROQ_API_KEY=...` (optional `GROQ_MODEL=...`) to use Groq, or set `LOCAL_ONLY=true` to force local Ollama (optional `OLLAMA_MODEL=...`).
+- Optional **LangSmith** tracing: set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY=...`, and `LANGCHAIN_PROJECT=ask-db-agent` in `.env` (automatically disabled when `LOCAL_ONLY=true`, and hides raw inputs/outputs by default).
 
 ### Tests & Evaluation
 ```powershell

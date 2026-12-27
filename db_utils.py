@@ -206,8 +206,14 @@ def find_database() -> tuple[str, str | None]:
         return dbs[0]["url"], dbs[0]["schema"]
     for number, db in enumerate(dbs, 1):
         print(f"{number}. {db['name']}")
-    chosen = dbs[int(input("Which database? Type its number: ")) - 1]
-    return chosen["url"], chosen["schema"]
+    while True:
+        try:
+            idx = int(input("Which database? Type its number: ").strip()) - 1
+            if 0 <= idx < len(dbs):
+                return dbs[idx]["url"], dbs[idx]["schema"]
+        except ValueError:
+            pass
+        print(f"Please enter a number between 1 and {len(dbs)}.")
 
 
 def catalog_path(url: str, schema: str | None) -> Path:
@@ -255,6 +261,79 @@ def _pick_groq_model(api_key: str, preferred: str = "openai/gpt-oss-20b") -> str
         if candidate in pool:
             return candidate
     return pool[0]
+
+
+def configure_langsmith() -> bool:
+    """Enable LangSmith tracing from .env/environment when configured (disabled in LOCAL_ONLY mode)."""
+    own = HERE / ".env"
+    settings = read_env(own) if own.exists() else {}
+    local_only = (os.getenv("LOCAL_ONLY") or settings.get("LOCAL_ONLY") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if local_only:
+        os.environ.pop("LANGCHAIN_TRACING_V2", None)
+        os.environ.pop("LANGSMITH_TRACING", None)
+        return False
+
+    api_key = (
+        os.getenv("LANGCHAIN_API_KEY")
+        or os.getenv("LANGSMITH_API_KEY")
+        or settings.get("LANGCHAIN_API_KEY")
+        or settings.get("LANGSMITH_API_KEY")
+    )
+    tracing = (
+        os.getenv("LANGCHAIN_TRACING_V2")
+        or os.getenv("LANGSMITH_TRACING")
+        or settings.get("LANGCHAIN_TRACING_V2")
+        or settings.get("LANGSMITH_TRACING")
+        or ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
+
+    if not api_key or not tracing:
+        return False
+
+    project = (
+        os.getenv("LANGCHAIN_PROJECT")
+        or os.getenv("LANGSMITH_PROJECT")
+        or settings.get("LANGCHAIN_PROJECT")
+        or settings.get("LANGSMITH_PROJECT")
+        or "ask-db-agent"
+    )
+    os.environ["LANGCHAIN_TRACING_V2"] = "true"
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGCHAIN_API_KEY"] = api_key
+    os.environ["LANGSMITH_API_KEY"] = api_key
+
+    endpoint = (
+        os.getenv("LANGSMITH_ENDPOINT")
+        or os.getenv("LANGCHAIN_ENDPOINT")
+        or settings.get("LANGSMITH_ENDPOINT")
+        or settings.get("LANGCHAIN_ENDPOINT")
+    )
+    if endpoint:
+        os.environ["LANGSMITH_ENDPOINT"] = endpoint
+        os.environ["LANGCHAIN_ENDPOINT"] = endpoint
+
+    agent_id = os.getenv("LANGSMITH_AGENT_ID") or settings.get("LANGSMITH_AGENT_ID")
+    agent_env = os.getenv("LANGSMITH_AGENT_ENVIRONMENT") or settings.get("LANGSMITH_AGENT_ENVIRONMENT")
+
+    if agent_id:
+        os.environ["LANGSMITH_AGENT_ID"] = agent_id
+        if agent_env:
+            os.environ["LANGSMITH_AGENT_ENVIRONMENT"] = agent_env
+        # LangSmith disables tracing if both AGENT_ID and PROJECT are set in env
+        os.environ.pop("LANGCHAIN_PROJECT", None)
+        os.environ.pop("LANGSMITH_PROJECT", None)
+        dest = f"{agent_id}-{agent_env}" if agent_env else agent_id
+    else:
+        os.environ["LANGCHAIN_PROJECT"] = project
+        os.environ["LANGSMITH_PROJECT"] = project
+        dest = project
+
+    os.environ.setdefault("LANGCHAIN_HIDE_INPUTS", settings.get("LANGCHAIN_HIDE_INPUTS", "true"))
+    os.environ.setdefault("LANGCHAIN_HIDE_OUTPUTS", settings.get("LANGCHAIN_HIDE_OUTPUTS", "true"))
+    print(f"LangSmith tracing: enabled ({dest})")
+    return True
 
 
 def get_llm():

@@ -9,7 +9,7 @@ from sqlalchemy import MetaData, Table, inspect, select
 
 from agents.state import AgentState
 from db_utils import SYSTEM_TABLES, catalog_path, create_ro_engine, find_databases, get_llm, structured_llm
-from safety import is_sensitive_column, redact_question_pii
+from safety import is_sensitive_column, mask_error, redact_question_pii
 
 
 class Column(BaseModel):
@@ -46,13 +46,16 @@ def read_schema(engine, schema_name: str | None = None) -> dict:
 
 def sample_rows(engine, table: str, schema_name: str | None = None, limit: int = 5) -> list[dict]:
     """Read a few sample rows while masking sensitive columns."""
-    tbl = Table(table, MetaData(), schema=schema_name, autoload_with=engine)
-    with engine.connect() as con:
-        rows = con.execute(select(tbl).limit(limit)).mappings().all()
-    return [
-        {k: "***" if is_sensitive_column(k) else str(v)[:60] for k, v in row.items()}
-        for row in rows
-    ]
+    try:
+        tbl = Table(table, MetaData(), schema=schema_name, autoload_with=engine)
+        with engine.connect() as con:
+            rows = con.execute(select(tbl).limit(limit)).mappings().all()
+        return [
+            {k: "***" if is_sensitive_column(k, table_name=table) else str(v)[:60] for k, v in row.items()}
+            for row in rows
+        ]
+    except Exception:
+        return []
 
 
 def build_profile_prompt(table: str, info: dict, rows: list[dict]) -> str:
@@ -99,6 +102,17 @@ def _merge_column_guesses(table_schema: dict, guesses: dict, previous_columns: d
     return columns
 
 
+def _load_json_dict(path: Path) -> dict:
+    """Safely load a JSON file into a dict, returning {} on missing or corrupt files."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def profile(
     engine,
     llm,
@@ -107,7 +121,7 @@ def profile(
     live_schema: dict | None = None,
 ) -> dict:
     """Profile new or changed tables and save the catalog after each table."""
-    existing_catalog = json.loads(catalog_file.read_text()) if catalog_file.exists() else {}
+    existing_catalog = _load_json_dict(catalog_file)
     updated_catalog = {}
     schema_map = live_schema if live_schema is not None else read_schema(engine, schema_name)
 
@@ -218,18 +232,25 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
         question = state["question"]
         if not pii_map:
             question, pii_map = redact_question_pii(question)
+        try:
+            live_schema = read_schema(engine, schema_name)
+        except Exception as exc:
+            err = mask_error(str(exc).splitlines()[0])
+            return {
+                "question": question,
+                "pii_map": pii_map,
+                "catalog": {},
+                "clarification": f"Database connection error: {err}",
+                "from_cache": False,
+                "pending_column": None,
+            }
 
-        live_schema = read_schema(engine, schema_name)
         current_hash = schema_hash(live_schema)
         cache = load_sql_cache(cache_file, current_hash)
 
-        if cat_file.exists() and not state.get("refresh"):
-            catalog = json.loads(cat_file.read_text())
-            if catalog and schema_matches(catalog, live_schema):
-                pass
-            else:
-                print("Running Profiler agent to update catalog...")
-                catalog = profile(engine, profiler_llm, cat_file, schema_name, live_schema=live_schema)
+        catalog = _load_json_dict(cat_file) if not state.get("refresh") else {}
+        if catalog and schema_matches(catalog, live_schema):
+            pass
         else:
             print("Running Profiler agent to update catalog...")
             catalog = profile(engine, profiler_llm, cat_file, schema_name, live_schema=live_schema)

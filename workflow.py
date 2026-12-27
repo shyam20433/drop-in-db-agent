@@ -23,6 +23,8 @@ def build_workflow(
     dialect = engine.dialect.name
 
     def route_after_profiler(state: AgentState) -> str:
+        if state.get("clarification"):
+            return "end"
         return "execute_sql" if state.get("from_cache") else "finder"
 
     def route_after_finder(state: AgentState) -> str:
@@ -53,7 +55,11 @@ def build_workflow(
     graph.add_node("explainer", make_explainer_node(llm, dialect))
 
     graph.set_entry_point("profiler")
-    graph.add_conditional_edges("profiler", route_after_profiler, {"execute_sql": "execute_sql", "finder": "finder"})
+    graph.add_conditional_edges(
+        "profiler",
+        route_after_profiler,
+        {"end": END, "execute_sql": "execute_sql", "finder": "finder"},
+    )
     graph.add_conditional_edges("finder", route_after_finder, {"end": END, "sql_writer": "sql_writer"})
     graph.add_edge("sql_writer", "execute_sql")
     graph.add_conditional_edges(

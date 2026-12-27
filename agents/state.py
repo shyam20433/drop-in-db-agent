@@ -8,7 +8,6 @@ MAX_ROWS = 100
 
 class AgentState(TypedDict):
     """Shared state passed across all LangGraph nodes."""
-
     question: str
     pii_map: dict[str, str]
     refresh: bool

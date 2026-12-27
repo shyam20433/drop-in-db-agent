@@ -45,8 +45,11 @@ def make_explainer_node(llm, dialect: str):
                 f"Last SQL: {masked_sql}\n"
                 f"Error: {mask_error(state['sql_error'])}"
             )
-            response = llm.invoke(prompt)
-            content = (response.content if hasattr(response, "content") else str(response)).strip()
+            try:
+                response = llm.invoke(prompt)
+                content = (response.content if hasattr(response, "content") else str(response)).strip()
+            except Exception:
+                content = mask_error(state["sql_error"])
             return {"answer": restore_pii(f"Could not run query:\n{content}", state.get("pii_map"))}
 
         if state.get("row_count", 0) == 0:
@@ -66,11 +69,14 @@ def make_explainer_node(llm, dialect: str):
             f"Rows returned: {state.get('row_count', 0)}{note}\n"
             f"Results:\n{rows_json}"
         )
-        response = llm.invoke(prompt)
-        summary = restore_pii((response.content if hasattr(response, "content") else str(response)).strip(), state.get("pii_map"))
-
         rows = state.get("rows", [])
         columns = state.get("columns", [])
+        try:
+            response = llm.invoke(prompt)
+            summary = restore_pii((response.content if hasattr(response, "content") else str(response)).strip(), state.get("pii_map"))
+        except Exception:
+            summary = f"Returned {len(rows)} row(s) from {', '.join(state.get('selected_tables', []))}."
+
         table_str = format_table(columns, rows)
         footer = f"\n(Showing first {MAX_ROWS} rows; more exist)" if state.get("truncated") else f"\n({len(rows)} row{'s' if len(rows) != 1 else ''})"
         return {"answer": f"{summary}\n\n{table_str}{footer}"}

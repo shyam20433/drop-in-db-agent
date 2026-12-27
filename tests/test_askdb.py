@@ -963,3 +963,189 @@ def test_result_checker_prompt_explains_masked_literals():
     assert seen_prompts
     assert "masked" in seen_prompts[0].lower() or "hidden" in seen_prompts[0].lower()
     assert res == {}
+
+
+# ---------------------------------------------------------------------------
+# 9. Part 2 TDD Tests: Masking Specific Fields, People-Table "name", Known PII
+# ---------------------------------------------------------------------------
+
+def test_mask_concatenated_and_plural_sensitive_columns():
+    from safety import serialize_row
+
+    row = {
+        "passwordhash": "h1",
+        "apikey": "k1",
+        "refresh_tokens": "t1",
+        "username": "alice99",
+        "fullname": "Alice Smith",
+        "phonenumber": "9876543210",
+        "emails": "alice@example.com",
+        "shipping_cost": 12.5,
+        "passenger_count": 3,
+        "opinion": "good",
+    }
+    llm_row = serialize_row(row, secrets_only=False)
+    for masked_key in ("passwordhash", "apikey", "refresh_tokens", "username", "fullname", "phonenumber", "emails"):
+        assert llm_row[masked_key] == "***", f"{masked_key} must be masked from LLM"
+    assert llm_row["shipping_cost"] == 12.5
+    assert llm_row["passenger_count"] == 3
+    assert llm_row["opinion"] == "good"
+
+    term_row = serialize_row(row, secrets_only=True)
+    for secret_key in ("passwordhash", "apikey", "refresh_tokens"):
+        assert term_row[secret_key] == "***", f"{secret_key} must be masked in terminal too"
+
+
+def test_mask_name_only_for_people_tables(tmp_path):
+    from agents.sql_writer_agent import make_execute_sql_node
+
+    db_file = tmp_path / "people_vs_places.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE users (id INT, name TEXT)"))
+        con.execute(text("CREATE TABLE restaurants (id INT, name TEXT)"))
+        con.execute(text("CREATE TABLE products (id INT, name TEXT)"))
+        con.execute(text("INSERT INTO users VALUES (1, 'Alice Person')"))
+        con.execute(text("INSERT INTO restaurants VALUES (1, 'Spice Hub')"))
+        con.execute(text("INSERT INTO products VALUES (1, 'Masala Dosa')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+
+    # sample_rows masks users.name, keeps restaurants.name & products.name
+    assert sample_rows(ro, "users")[0]["name"] == "***"
+    assert sample_rows(ro, "restaurants")[0]["name"] == "Spice Hub"
+    assert sample_rows(ro, "products")[0]["name"] == "Masala Dosa"
+
+    # execute_sql masks users.name from LLM, keeps restaurants.name & products.name visible to LLM
+    exec_node = make_execute_sql_node(ro)
+    res_user = exec_node({"sql": "SELECT id, name FROM users"})
+    res_rest = exec_node({"sql": "SELECT id, name FROM restaurants"})
+    res_prod = exec_node({"sql": "SELECT id, name FROM products"})
+    ro.dispose()
+
+    assert res_user["llm_rows"][0]["name"] == "***"
+    assert res_user["rows"][0]["name"] == "Alice Person"
+    assert res_rest["llm_rows"][0]["name"] == "Spice Hub"
+    assert res_prod["llm_rows"][0]["name"] == "Masala Dosa"
+
+
+def test_known_pii_placeholder_round_trip(tmp_path):
+    from safety import redact_question_pii, restore_pii
+
+    masked, pii_map = redact_question_pii(
+        "Show orders for Alice Wonderland at alice@example.com or 9876543210",
+        known_pii=["Alice Wonderland"],
+    )
+    assert "Alice Wonderland" not in masked
+    assert "alice@example.com" not in masked
+    assert "9876543210" not in masked
+    assert "<PII_1>" in masked
+    assert "<EMAIL_1>" in masked
+    assert "<PHONE_1>" in masked
+
+    restored = restore_pii("Orders for <PII_1> (<EMAIL_1>, <PHONE_1>)", pii_map)
+    assert "Alice Wonderland" in restored
+    assert "alice@example.com" in restored
+    assert "9876543210" in restored
+
+
+def test_count_star_allowed_on_table_with_secret_columns():
+    catalog = {
+        "users": {
+            "columns": {"id": {"type": "INT"}, "passwordhash": {"type": "TEXT"}},
+            "schema": {"columns": {"id": "INT", "passwordhash": "TEXT"}, "foreign_keys": []},
+        }
+    }
+    assert validate_read_only_sql("SELECT COUNT(*) AS cnt FROM users", "postgresql", catalog=catalog) is None
+    assert validate_read_only_sql("SELECT * FROM users", "postgresql", catalog=catalog) is not None
+
+
+def test_graceful_exception_handling_across_agents(tmp_path):
+    # 1. Corrupt catalog JSON does not crash profiler or chat
+    db_file = tmp_path / "err.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE orders (id INT)"))
+        con.execute(text("INSERT INTO orders VALUES (1)"))
+    rw.dispose()
+
+    cat_file = tmp_path / "corrupt_cat.json"
+    cat_file.write_text("{not valid json", encoding="utf-8")
+
+    class ExplainerFailsLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, _prompt):
+                    if schema is TableInfo:
+                        return TableInfo(description="Orders", columns=[Column(name="id", meaning="ID", sure=True)])
+                    if schema is FinderResult:
+                        return FinderResult(needs_clarification=False, tables=["orders"])
+                    if schema is SQLResult:
+                        return SQLResult(sql="SELECT id FROM orders")
+                    return None
+            return Runner()
+
+        def invoke(self, _prompt):
+            raise RuntimeError("Explainer LLM rate limit")
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    app = build_workflow(ExplainerFailsLLM(), ro, cat_file)
+    res = app.invoke({"question": "list orders", "refresh": False})
+    ro.dispose()
+    # Even when Explainer LLM fails, user still gets the fallback summary + table
+    assert res["rows"] == [{"id": 1}]
+    assert "Returned 1 row(s)" in res["answer"]
+
+    # 2. Unreachable database returns clean clarification instead of crashing
+    bad_engine = create_ro_engine(f"sqlite:///file:{(tmp_path / 'missing_dir' / 'nope.db').as_posix()}?mode=ro&uri=true")
+    app_bad = build_workflow(ExplainerFailsLLM(), bad_engine, tmp_path / "cat_bad.json")
+    res_bad = app_bad.invoke({"question": "list orders", "refresh": False})
+    bad_engine.dispose()
+    assert "Database connection error" in res_bad["clarification"]
+
+
+def test_configure_langsmith_respects_local_only_and_env(tmp_path, monkeypatch):
+    from db_utils import configure_langsmith
+
+    here = tmp_path / "askdb"
+    here.mkdir()
+    (here / ".env").write_text(
+        "LANGCHAIN_TRACING_V2=true\n"
+        "LANGCHAIN_API_KEY=lsv2_test_key\n"
+        "LANGCHAIN_PROJECT=my-proj\n"
+        "LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com\n"
+        "LANGSMITH_AGENT_ID=ask-db\n"
+        "LANGSMITH_AGENT_ENVIRONMENT=local\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(db_utils, "HERE", here)
+    for var in (
+        "LOCAL_ONLY",
+        "LANGCHAIN_TRACING_V2",
+        "LANGSMITH_TRACING",
+        "LANGCHAIN_API_KEY",
+        "LANGSMITH_API_KEY",
+        "LANGCHAIN_PROJECT",
+        "LANGSMITH_PROJECT",
+        "LANGSMITH_ENDPOINT",
+        "LANGCHAIN_ENDPOINT",
+        "LANGSMITH_AGENT_ID",
+        "LANGSMITH_AGENT_ENVIRONMENT",
+        "LANGCHAIN_HIDE_INPUTS",
+        "LANGCHAIN_HIDE_OUTPUTS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert configure_langsmith() is True
+    assert os.environ["LANGCHAIN_TRACING_V2"] == "true"
+    assert "LANGCHAIN_PROJECT" not in os.environ
+    assert os.environ["LANGSMITH_ENDPOINT"] == "https://aws.api.smith.langchain.com"
+    assert os.environ["LANGSMITH_AGENT_ID"] == "ask-db"
+    assert os.environ["LANGSMITH_AGENT_ENVIRONMENT"] == "local"
+    assert os.environ["LANGCHAIN_HIDE_INPUTS"] == "true"
+
+    # LOCAL_ONLY=true disables LangSmith cloud tracing
+    monkeypatch.setenv("LOCAL_ONLY", "true")
+    assert configure_langsmith() is False
+    assert "LANGCHAIN_TRACING_V2" not in os.environ

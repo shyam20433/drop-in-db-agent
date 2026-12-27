@@ -4,10 +4,13 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 
+from db_utils import configure_langsmith, find_databases, get_llm
+
+configure_langsmith()
+
 from agents.finder_agent import confirm_column_meaning
 from agents.profiler_agent import has_relative_or_hardcoded_date, save_confirmed_sql
 from agents.router_agent import DatabaseTarget, ask_multi_db, init_database_targets
-from db_utils import find_databases, get_llm
 from workflow import build_workflow
 
 
@@ -27,8 +30,12 @@ def _print_tables(targets: list[DatabaseTarget]) -> None:
     for target in targets:
         print(f"\n[{target.name}]")
         if target.cat_file.exists():
-            for table_name, meta in json.loads(target.cat_file.read_text()).items():
-                print(f"  - {table_name}: {meta.get('description', '')}")
+            try:
+                catalog = json.loads(target.cat_file.read_text())
+                for table_name, meta in catalog.items():
+                    print(f"  - {table_name}: {meta.get('description', '')}")
+            except (OSError, json.JSONDecodeError):
+                print("  Catalog file could not be read — run /refresh to rebuild it.")
         else:
             print("  No catalog yet — ask a question to trigger the Profiler agent.")
 
@@ -157,13 +164,21 @@ def main() -> None:
     parser.add_argument("--no-sql", action="store_true", help="Hide generated SQL queries.")
     args = parser.parse_args()
 
-    llm = get_llm()
-    targets = init_database_targets(llm, find_databases(), build_workflow)
+    try:
+        llm = get_llm()
+
+        targets = init_database_targets(llm, find_databases(), build_workflow)
+    except Exception as exc:
+        raise SystemExit(f"Startup error: {str(exc).splitlines()[0][:200]}") from None
+
     show_sql = not args.no_sql
 
     if args.question:
-        result = ask_multi_db(llm, targets, args.question, refresh=args.refresh, trace=True)
-        _print_result(result, show_sql=show_sql)
+        try:
+            result = ask_multi_db(llm, targets, args.question, refresh=args.refresh, trace=True)
+            _print_result(result, show_sql=show_sql)
+        except Exception as exc:
+            print(f"\nError: {str(exc).splitlines()[0][:200]}")
         return
 
     print("\nAsk-DB ready! Commands: /tables, /refresh, /sql, /trace, /new, /confirm, exit\n")
@@ -187,14 +202,19 @@ def main() -> None:
             continue
 
         query = session.prepare_query(user_input)
-        result = ask_multi_db(
-            llm,
-            targets,
-            query,
-            history=session.history,
-            refresh=session.force_refresh,
-            trace=session.show_trace,
-        )
+        try:
+            result = ask_multi_db(
+                llm,
+                targets,
+                query,
+                history=session.history,
+                refresh=session.force_refresh,
+                trace=session.show_trace,
+            )
+        except Exception as exc:
+            session.force_refresh = False
+            print(f"\nError: {str(exc).splitlines()[0][:200]}")
+            continue
         session.force_refresh = False
         _print_result(result, show_sql=session.show_sql)
         session.record_turn_result(query, result)
