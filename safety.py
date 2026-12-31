@@ -443,13 +443,19 @@ def mask_sql_literals(sql: str, dialect: str | None = None) -> str:
         return re.sub(r"'[^']*'", "'***'", sql)
 
 
-def mask_error(err: str) -> str:
-    """Redact quoted literals and row values from database error messages before sending to the LLM."""
+_SECRET_TOKEN_RE = re.compile(r"\b(?:gsk|lsv2|sk|pk)_[A-Za-z0-9_-]+\b")
+
+
+def mask_error(err: str, max_len: int | None = 300) -> str:
+    """Redact literals, API keys, emails, phones, and row values from error messages."""
     if not err:
         return err
-    redacted = re.sub(r"'[^']*'", "'***'", err)
+    redacted = _SECRET_TOKEN_RE.sub("***", err)
+    redacted = _EMAIL_RE.sub("***", redacted)
+    redacted = _PHONE_RE.sub(lambda m: m.group(0) if _DATE_ISO_RE.match(m.group(0).strip()) or sum(c.isdigit() for c in m.group(0)) < 8 else "***", redacted)
+    redacted = re.sub(r"'[^']*'", "'***'", redacted)
     redacted = re.sub(r"Key \([^)]+\)=\([^)]+\)", "Key (***)=(***)", redacted, flags=re.I)
-    return redacted[:300]
+    return redacted if max_len is None else redacted[:max_len]
 
 
 def serialize_row(row: dict, extra_masked: set[str] | None = None, secrets_only: bool = False) -> dict:

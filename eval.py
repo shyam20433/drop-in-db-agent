@@ -1,6 +1,6 @@
 """Evaluation benchmark: sample database + 30 questions with expected results."""
 import argparse
-import json
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -179,7 +179,6 @@ def _build_mock_llm():
             class Runner:
                 def invoke(_, prompt):
                     if schema is TableInfo:
-                        import re
                         cols_line = next((ln for ln in prompt.splitlines() if ln.startswith("Columns: ")), "")
                         col_names = re.findall(r"'([^']+)':", cols_line)
                         return TableInfo(

@@ -11,7 +11,7 @@ from agents.explainer_agent import format_table
 from agents.profiler_agent import read_schema, sql_cache_path
 from agents.state import DbCatalogs, HistoryEntry
 from db_utils import catalog_path, create_ro_engine, structured_llm
-from safety import redact_question_pii, restore_pii
+from safety import redact_question_pii
 
 
 class RouterResult(BaseModel):

@@ -1,5 +1,5 @@
 """Shared LangGraph state, catalog type definitions, and execution constants."""
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 MAX_RETRIES = 3
 MAX_CHECK_RETRIES = 2
@@ -13,6 +13,7 @@ class ColumnMeta(TypedDict):
     meaning: str
     sure: bool
     confirmed: bool
+    values: NotRequired[list[str]]
 
 
 class TableSchema(TypedDict):
@@ -28,6 +29,7 @@ class TableCatalog(TypedDict):
     description: str
     columns: dict[str, ColumnMeta]
     schema: TableSchema
+    profile_failed: NotRequired[bool]
 
 
 Catalog = dict[str, TableCatalog]
@@ -82,3 +84,4 @@ class AgentState(TypedDict):
     row_count: int
     truncated: bool
     answer: str
+    suggestions: list[str]

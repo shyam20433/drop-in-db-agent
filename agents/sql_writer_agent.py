@@ -91,6 +91,7 @@ def make_sql_writer_node(llm, dialect: str):
             "(example: SELECT restaurant_id, LOWER(order_status) AS order_status, COUNT(*) AS num_orders "
             "FROM orders GROUP BY restaurant_id, LOWER(order_status)).\n"
             "- For string filters, use portable case-insensitive matching: LOWER(col) = LOWER('value') or LOWER(col) LIKE LOWER('%value%').\n"
+            "- When a column lists [values: ...], ALWAYS filter using the exact real values listed. Map plain user terms (e.g. 'active') to the clearly matching value (e.g. 'ENABLED') when unambiguous; never guess coded values.\n"
             f"- Use valid {dialect} SQL syntax.\n"
             "- Limit large row-level outputs (e.g. LIMIT 100) unless aggregating with COUNT/SUM/AVG.\n"
             "- Never use INSERT, UPDATE, DELETE, DROP, SELECT INTO, or multiple statements.\n"

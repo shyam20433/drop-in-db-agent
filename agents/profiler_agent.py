@@ -68,6 +68,107 @@ def build_profile_prompt(table: str, info: TableSchema, rows: list[dict]) -> str
     )
 
 
+MAX_DISTINCT_VALUES = 20
+MAX_DISTINCT_LEN = 40
+_SKIP_DISTINCT_TYPES = (
+    "BLOB",
+    "BYTEA",
+    "JSON",
+    "JSONB",
+    "UUID",
+    "TIMESTAMP",
+    "DATETIME",
+    "DATE",
+    "FLOAT",
+    "DOUBLE",
+    "REAL",
+    "DECIMAL",
+    "NUMERIC",
+)
+
+
+def _should_scan_distinct(table_name: str, col_name: str, col_type: str) -> bool:
+    """Return True if a column is safe and appropriate for distinct-value scanning."""
+    if is_sensitive_column(col_name, table_name=table_name):
+        return False
+    upper_type = (col_type or "").upper()
+    return not any(skip in upper_type for skip in _SKIP_DISTINCT_TYPES)
+
+
+def read_distinct_values(
+    engine,
+    table_name: str,
+    table_schema: TableSchema,
+    schema_name: str | None = None,
+    max_values: int = MAX_DISTINCT_VALUES,
+) -> dict[str, list[str]]:
+    """Read distinct non-null values (<= max_values) in plain code without using the LLM."""
+    result: dict[str, list[str]] = {}
+    try:
+        tbl = Table(table_name, MetaData(), schema=schema_name, autoload_with=engine)
+    except Exception:
+        return result
+
+    with engine.connect() as con:
+        for col_name, col_type in table_schema.get("columns", {}).items():
+            if col_name not in tbl.c or not _should_scan_distinct(table_name, col_name, col_type):
+                continue
+            try:
+                stmt = (
+                    select(tbl.c[col_name])
+                    .where(tbl.c[col_name].is_not(None))
+                    .distinct()
+                    .limit(max_values + 1)
+                )
+                rows = con.execute(stmt).scalars().all()
+            except Exception:
+                continue
+            if 1 <= len(rows) <= max_values:
+                str_vals = [str(v) for v in rows]
+                if all(len(v) <= MAX_DISTINCT_LEN for v in str_vals):
+                    result[col_name] = sorted(str_vals)
+        try:
+            con.rollback()
+        except Exception:
+            pass
+    return result
+
+
+def refresh_distinct_values(
+    engine,
+    catalog: Catalog,
+    schema_name: str | None = None,
+) -> bool:
+    """Refresh distinct values for every table in catalog; return True if any entry changed."""
+    changed = False
+    for table_name, entry in catalog.items():
+        table_schema = entry.get("schema", {})
+        distinct_map = read_distinct_values(engine, table_name, table_schema, schema_name)
+        for col_name, col_meta in entry.get("columns", {}).items():
+            if is_sensitive_column(col_name, table_name=table_name):
+                if "values" in col_meta:
+                    del col_meta["values"]
+                    changed = True
+                continue
+            new_vals = distinct_map.get(col_name)
+            old_vals = col_meta.get("values")
+            if new_vals is not None:
+                if old_vals != new_vals:
+                    col_meta["values"] = new_vals
+                    changed = True
+            elif "values" in col_meta:
+                del col_meta["values"]
+                changed = True
+    return changed
+
+
+def _is_failed_entry(entry: dict | None) -> bool:
+    """Return True if a catalog table entry represents a failed profile attempt."""
+    if not entry:
+        return True
+    return bool(entry.get("profile_failed")) or "(profiling failed)" in entry.get("description", "")
+
+
 def _build_fallback_table(
     table_name: str,
     table_schema: TableSchema,
@@ -76,6 +177,7 @@ def _build_fallback_table(
     """Create a minimal catalog entry when profiling a table fails."""
     return {
         "description": f"Table {table_name} (profiling failed)",
+        "profile_failed": True,
         "columns": {
             col_name: {
                 "type": col_type,
@@ -87,6 +189,7 @@ def _build_fallback_table(
         },
         "schema": table_schema,
     }
+
 
 def _merge_column_guesses(
     table_schema: TableSchema,
@@ -133,30 +236,44 @@ def profile(
     schema_map = live_schema if live_schema is not None else read_schema(engine, schema_name)
 
     for table_name, table_schema in schema_map.items():
-        if table_name in existing_catalog and existing_catalog[table_name].get("schema") == table_schema:
-            updated_catalog[table_name] = existing_catalog[table_name]
+        existing_entry = existing_catalog.get(table_name)
+        if (
+            existing_entry is not None
+            and existing_entry.get("schema") == table_schema
+            and not _is_failed_entry(existing_entry)
+        ):
+            updated_catalog[table_name] = existing_entry
             print(f"skip     {table_name}")
-            continue
+        else:
+            print(f"profile  {table_name}")
+            previous_columns = existing_entry.get("columns", {}) if existing_entry else {}
+            try:
+                rows = sample_rows(engine, table_name, schema_name)
+                result = llm.invoke(build_profile_prompt(table_name, table_schema, rows))
+                guesses = {col.name: col for col in result.columns}
+                updated_catalog[table_name] = {
+                    "description": result.description,
+                    "columns": _merge_column_guesses(table_schema, guesses, previous_columns),
+                    "schema": table_schema,
+                }
+            except Exception as exc:
+                masked_err = mask_error(str(exc), max_len=None)
+                print(f"warn     {table_name}: profiling failed ({masked_err}); continuing")
+                if existing_entry is not None and not _is_failed_entry(existing_entry):
+                    updated_catalog[table_name] = existing_entry
+                else:
+                    updated_catalog[table_name] = _build_fallback_table(
+                        table_name, table_schema, previous_columns
+                    )
 
-        print(f"profile  {table_name}")
-        previous_columns = existing_catalog.get(table_name, {}).get("columns", {})
-        try:
-            rows = sample_rows(engine, table_name, schema_name)
-            result = llm.invoke(build_profile_prompt(table_name, table_schema, rows))
-            guesses = {col.name: col for col in result.columns}
-            updated_catalog[table_name] = {
-                "description": result.description,
-                "columns": _merge_column_guesses(table_schema, guesses, previous_columns),
-                "schema": table_schema,
-            }
-        except Exception as exc:
-            err_line = str(exc).splitlines()[0][:120]
-            print(f"warn     {table_name}: profiling failed ({err_line}); continuing")
-            updated_catalog[table_name] = (
-                existing_catalog[table_name]
-                if table_name in existing_catalog
-                else _build_fallback_table(table_name, table_schema, previous_columns)
-            )
+        distinct_map = read_distinct_values(engine, table_name, table_schema, schema_name)
+        for col_name, col_meta in updated_catalog[table_name].get("columns", {}).items():
+            if is_sensitive_column(col_name, table_name=table_name):
+                col_meta.pop("values", None)
+            elif col_name in distinct_map:
+                col_meta["values"] = distinct_map[col_name]
+            else:
+                col_meta.pop("values", None)
 
         catalog_file.write_text(json.dumps(updated_catalog, indent=2))
 
@@ -170,10 +287,13 @@ def schema_hash(live_schema: dict[str, TableSchema]) -> str:
 
 
 def schema_matches(catalog: Catalog, live_schema: dict[str, TableSchema]) -> bool:
-    """Return True only if cached catalog tables and schemas match the live database."""
+    """Return True only if cached catalog tables match live schema and none failed profiling."""
     if set(catalog.keys()) != set(live_schema.keys()):
         return False
-    return all(catalog[t].get("schema") == info for t, info in live_schema.items())
+    return all(
+        catalog[t].get("schema") == info and not _is_failed_entry(catalog[t])
+        for t, info in live_schema.items()
+    )
 
 
 def sql_cache_path(cat_file: Path) -> Path:
@@ -257,7 +377,8 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
 
         catalog = _load_json_dict(cat_file) if not state.get("refresh") else {}
         if catalog and schema_matches(catalog, live_schema):
-            pass
+            if refresh_distinct_values(engine, catalog, schema_name):
+                cat_file.write_text(json.dumps(catalog, indent=2))
         else:
             print("Running Profiler agent to update catalog...")
             catalog = profile(engine, profiler_llm, cat_file, schema_name, live_schema=live_schema)

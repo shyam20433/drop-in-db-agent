@@ -1149,3 +1149,277 @@ def test_configure_langsmith_respects_local_only_and_env(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_ONLY", "true")
     assert configure_langsmith() is False
     assert "LANGCHAIN_TRACING_V2" not in os.environ
+
+
+def test_explainer_suggestions_and_chat_number_selection():
+    from agents.explainer_agent import ExplainerResult, make_explainer_node
+    from chat import ChatSession
+
+    class SuggestLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    assert "Available tables:" in prompt
+                    if schema is ExplainerResult:
+                        return ExplainerResult(
+                            summary="Counted 10 orders.",
+                            suggestions=[
+                                "Break down orders by status",
+                                "Show revenue per restaurant",
+                                "Top 5 ordered menu items",
+                            ],
+                        )
+                    return None
+            return Runner()
+
+    node = make_explainer_node(SuggestLLM(), "sqlite")
+    out = node({
+        "question": "How many orders?",
+        "selected_tables": ["orders"],
+        "catalog": {"orders": {"columns": {"id": {}, "order_status": {}, "total_amount": {}}}},
+        "sql": "SELECT COUNT(*) AS cnt FROM orders",
+        "columns": ["cnt"],
+        "rows": [{"cnt": 10}],
+        "llm_rows": [{"cnt": 10}],
+        "row_count": 1,
+        "truncated": False,
+        "pii_map": {},
+    })
+    assert "Counted 10 orders." in out["answer"]
+    assert len(out["suggestions"]) == 3
+
+    session = ChatSession(targets=[])
+    session.record_turn_result("How many orders?", out)
+    assert session.prepare_query("2") == "Show revenue per restaurant"
+
+
+# ---------------------------------------------------------------------------
+# 10. TDD Failing Tests: Retry Failed Profiles, Distinct Values,
+#     Obvious Columns, Generic Tokens, Skip/New Question & 3 Sample DBs
+# ---------------------------------------------------------------------------
+
+def test_failed_table_profile_is_retried_and_prints_masked_reason(tmp_path, capsys):
+    db_file = tmp_path / "retry_prof.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE items (id INT, label TEXT)"))
+        con.execute(text("INSERT INTO items VALUES (1, 'Box')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "cat.json"
+    attempts = {"n": 0}
+
+    class FlakyOnceLLM:
+        def invoke(_, prompt):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("Auth failed for key 'gsk_supersecretkey123456' on endpoint " + ("x" * 160))
+            return TableInfo(
+                description="Items table",
+                columns=[
+                    Column(name="id", meaning="Item ID", sure=True),
+                    Column(name="label", meaning="Item label", sure=True),
+                ],
+            )
+
+    cat1 = profile(ro, FlakyOnceLLM(), cat_file)
+    captured = capsys.readouterr().out
+    assert "gsk_supersecretkey123456" not in captured
+    assert "endpoint" in captured
+    assert cat1["items"].get("profile_failed") is True
+
+    # Next run MUST retry the failed table even though schema is unchanged
+    cat2 = profile(ro, FlakyOnceLLM(), cat_file)
+    ro.dispose()
+    assert attempts["n"] == 2
+    assert cat2["items"].get("profile_failed") is not True
+    assert cat2["items"]["description"] == "Items table"
+
+
+def test_distinct_values_stored_without_llm_and_refreshed_on_start(tmp_path):
+    db_file = tmp_path / "vals.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE accounts (id INT, state TEXT, email TEXT, notes TEXT)"))
+        con.execute(text("INSERT INTO accounts VALUES (1, 'ENABLED', 'a@b.com', 'ok'), (2, 'DISABLED', 'c@d.com', 'no')"))
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "cat.json"
+    llm_calls = {"profile": 0}
+
+    class CountLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    if schema is TableInfo:
+                        llm_calls["profile"] += 1
+                        return TableInfo(
+                            description="Accounts",
+                            columns=[
+                                Column(name="id", meaning="ID", sure=True),
+                                Column(name="state", meaning="Account state", sure=True),
+                                Column(name="email", meaning="Email", sure=True),
+                                Column(name="notes", meaning="Notes", sure=True),
+                            ],
+                        )
+                    if schema is FinderResult:
+                        return FinderResult(needs_clarification=False, tables=["accounts"])
+                    if schema is SQLResult:
+                        return SQLResult(sql="SELECT COUNT(*) AS cnt FROM accounts")
+                    return None
+            return Runner()
+
+        def invoke(self, _prompt):
+            return SimpleNamespace(content="Done.")
+
+    app = build_workflow(CountLLM(), ro, cat_file)
+    res1 = app.invoke({"question": "count accounts", "refresh": False})
+    assert res1["catalog"]["accounts"]["columns"]["state"]["values"] == ["DISABLED", "ENABLED"]
+    assert "values" not in res1["catalog"]["accounts"]["columns"]["email"]
+    assert llm_calls["profile"] == 1
+    ro.dispose()
+
+    # Add a new distinct value without changing schema -> refreshed on next start with NO LLM re-profile
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("INSERT INTO accounts VALUES (3, 'PENDING', 'e@f.com', 'wait')"))
+    rw.dispose()
+
+    ro2 = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    app2 = build_workflow(CountLLM(), ro2, cat_file)
+    res2 = app2.invoke({"question": "count accounts", "refresh": False})
+    ro2.dispose()
+    assert res2["catalog"]["accounts"]["columns"]["state"]["values"] == ["DISABLED", "ENABLED", "PENDING"]
+    assert llm_calls["profile"] == 1
+
+
+def test_values_passed_to_finder_and_sql_writer():
+    from agents.finder_agent import catalog_summary, format_table_context
+
+    cat = {
+        "accounts": {
+            "description": "Accounts table",
+            "columns": {
+                "id": {"type": "INT", "meaning": "ID", "sure": True, "confirmed": False},
+                "state": {
+                    "type": "TEXT",
+                    "meaning": "Account state",
+                    "sure": True,
+                    "confirmed": False,
+                    "values": ["DISABLED", "ENABLED"],
+                },
+            },
+            "schema": {"columns": {"id": "INT", "state": "TEXT"}, "foreign_keys": []},
+        }
+    }
+    summary = catalog_summary(cat)
+    context = format_table_context(cat, ["accounts"], None)
+    assert "ENABLED" in summary and "DISABLED" in summary
+    assert "ENABLED" in context and "DISABLED" in context
+
+
+def test_obvious_columns_and_generic_tokens_not_asked():
+    from agents.finder_agent import _find_relevant_unsure_column
+
+    catalog = {
+        "shipments": {
+            "description": "Shipments",
+            "columns": {
+                "shipment_number": {"type": "TEXT", "meaning": "number", "sure": False, "confirmed": False},
+                "phone_number": {"type": "TEXT", "meaning": "phone", "sure": False, "confirmed": False},
+                "status": {
+                    "type": "TEXT",
+                    "meaning": "status",
+                    "sure": False,
+                    "confirmed": False,
+                    "values": ["ENABLED", "DISABLED"],
+                },
+                "created_at": {"type": "TIMESTAMP", "meaning": "created", "sure": False, "confirmed": False},
+                "zqx_mode": {"type": "TEXT", "meaning": "unknown", "sure": False, "confirmed": False, "values": ["0", "1"]},
+            },
+            "schema": {"columns": {}, "foreign_keys": []},
+        }
+    }
+
+    # Generic "number" must NOT match phone_number
+    assert _find_relevant_unsure_column("show order number", catalog, ["shipments"], []) is None
+    # Obvious columns with readable values or standard names must NOT ask
+    assert _find_relevant_unsure_column("show status", catalog, ["shipments"], []) is None
+    assert _find_relevant_unsure_column("show created_at", catalog, ["shipments"], []) is None
+    # Truly cryptic column with coded values MUST still ask
+    assert _find_relevant_unsure_column("filter by zqx_mode", catalog, ["shipments"], []) == "shipments.zqx_mode"
+
+
+def test_skip_and_new_question_not_saved_as_column_meaning(tmp_path):
+    from chat import ChatSession
+
+    cat_file = tmp_path / "catalog_x.json"
+    cat_file.write_text(
+        '{"records": {"description": "R", "columns": {"zqx": {"type": "TEXT", "meaning": "guess", "sure": false, "confirmed": false}}, "schema": {"columns": {"zqx": "TEXT"}, "foreign_keys": []}}}',
+        encoding="utf-8",
+    )
+
+    session = ChatSession(targets=[])
+    session.pending_question = "show zqx"
+    session.pending_column = "records.zqx"
+    session.pending_cat_file = cat_file
+
+    # 1. Typing "skip" must NOT save "skip" as column meaning
+    q_skip = session.prepare_query("skip")
+    assert q_skip == "show zqx"
+    import json
+    assert json.loads(cat_file.read_text())["records"]["columns"]["zqx"]["confirmed"] is False
+
+    # 2. Typing a new question must NOT save the question as column meaning
+    session.pending_question = "show zqx"
+    session.pending_column = "records.zqx"
+    session.pending_cat_file = cat_file
+    q_new = session.prepare_query("How many records are there?")
+    assert q_new == "How many records are there?"
+    assert json.loads(cat_file.read_text())["records"]["columns"]["zqx"]["confirmed"] is False
+
+
+def test_three_sample_databases_distinct_values_and_confirmed_per_db(tmp_path):
+    from agents.finder_agent import confirm_column_meaning
+
+    specs = [
+        ("svc_alpha.db", "tenants", "acct_state", ["ENABLED", "DISABLED"]),
+        ("svc_beta.db", "members", "active_code", ["A", "I"]),
+        ("svc_gamma.db", "devices", "is_on_flag", ["0", "1"]),
+    ]
+
+    for db_name, tbl_name, col_name, vals in specs:
+        db_file = tmp_path / db_name
+        cat_file = tmp_path / f"catalog_{db_name}.json"
+        rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+        with rw.begin() as con:
+            col_type = "INTEGER" if vals == ["0", "1"] else "TEXT"
+            con.execute(text(f"CREATE TABLE {tbl_name} (id INT, {col_name} {col_type})"))
+            for i, v in enumerate(vals, 1):
+                con.execute(text(f"INSERT INTO {tbl_name} VALUES (:i, :v)"), {"i": i, "v": int(v) if col_type == "INTEGER" else v})
+        rw.dispose()
+
+        ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+
+        class GenericLLM:
+            def invoke(_, prompt):
+                return TableInfo(
+                    description=f"{tbl_name} table",
+                    columns=[
+                        Column(name="id", meaning="Row ID", sure=True),
+                        Column(name=col_name, meaning="flag", sure=False),
+                    ],
+                )
+
+        cat = profile(ro, GenericLLM(), cat_file)
+        ro.dispose()
+        assert cat[tbl_name]["columns"][col_name]["values"] == sorted(vals)
+
+        # Save confirmed meaning per database independently
+        confirm_column_meaning(cat_file, f"{tbl_name}.{col_name}", f"Custom meaning for {db_name}")
+        import json
+        saved = json.loads(cat_file.read_text())
+        assert saved[tbl_name]["columns"][col_name]["confirmed"] is True
+        assert saved[tbl_name]["columns"][col_name]["meaning"] == f"Custom meaning for {db_name}"

@@ -23,6 +23,11 @@ def _print_result(result: dict, show_sql: bool) -> None:
         tag = "[SQL cached]" if result.get("from_cache") else "[SQL]"
         print(f"\n{tag} {result['sql']}")
     print(f"\nBot: {result.get('answer', '')}")
+    suggestions = result.get("suggestions") or []
+    if suggestions:
+        print("\nSuggested follow-ups (type a number to ask):")
+        for idx, question in enumerate(suggestions, 1):
+            print(f"  {idx}. {question}")
 
 
 def _print_tables(targets: list[DatabaseTarget]) -> None:
@@ -40,6 +45,40 @@ def _print_tables(targets: list[DatabaseTarget]) -> None:
             print("  No catalog yet — ask a question to trigger the Profiler agent.")
 
 
+_SKIP_WORDS = {"skip", "/skip", "idk", "not sure"}
+_QUESTION_STARTERS = {
+    "show",
+    "list",
+    "count",
+    "get",
+    "find",
+    "what",
+    "how",
+    "which",
+    "who",
+    "where",
+    "when",
+    "why",
+    "give",
+    "return",
+    "tell",
+    "compare",
+    "sum",
+    "total",
+    "top",
+    "select",
+}
+
+
+def _looks_like_new_question(text: str) -> bool:
+    """Return True if user input looks like a fresh question rather than a column definition."""
+    stripped = text.strip()
+    if stripped.endswith("?"):
+        return True
+    first = stripped.split(None, 1)[0].lower() if stripped else ""
+    return first in _QUESTION_STARTERS
+
+
 @dataclass
 class ChatSession:
     """Holds CLI state for clarification limits, commands, history, and SQL caching."""
@@ -54,6 +93,7 @@ class ChatSession:
     pending_cat_file: Path | None = None
     clarification_rounds: int = 0
     last_cacheable: dict | None = None
+    last_suggestions: list[str] = field(default_factory=list)
 
     def handle_command(self, user_input: str) -> bool:
         """Handle slash commands at any time; return True if input was a command."""
@@ -66,12 +106,18 @@ class ChatSession:
             self.last_cacheable = None
             return True
 
+        if cmd == "/skip" and self.pending_column:
+            print(f"Skipped confirming {self.pending_column}.")
+            self.pending_column = None
+            self.pending_cat_file = None
+            return True
         if cmd == "/new":
             self.pending_question = None
             self.pending_column = None
             self.pending_cat_file = None
             self.clarification_rounds = 0
             self.last_cacheable = None
+            self.last_suggestions = []
             print("Started a new question.")
             return True
         if cmd == "/tables":
@@ -92,9 +138,24 @@ class ChatSession:
         return False
 
     def prepare_query(self, user_input: str) -> str:
+        #  do the bot waiting for an answer for last question are is the user asking something brand new ???
+    
         """Resolve column confirmation or a single clarification round."""
         self.last_cacheable = None
         if self.pending_column:
+            lower_input = user_input.strip().lower()
+            if lower_input in _SKIP_WORDS:
+                print(f"Skipped confirming {self.pending_column}.")
+                query = self.pending_question or user_input
+                self.pending_column = None
+                self.pending_cat_file = None
+                self.pending_question = None
+                return query
+            if _looks_like_new_question(user_input):
+                self.pending_column = None
+                self.pending_cat_file = None
+                self.pending_question = None
+                return user_input
             target_cat = self.pending_cat_file or self.targets[0].cat_file
             confirm_column_meaning(target_cat, self.pending_column, user_input)
             print(f"Saved meaning for {self.pending_column}.")
@@ -108,6 +169,13 @@ class ChatSession:
             query = f"{self.pending_question} (Clarification: {user_input})"
             self.pending_question = None
             return query
+
+        if user_input.isdigit() and self.last_suggestions:
+            idx = int(user_input) - 1
+            if 0 <= idx < len(self.last_suggestions):
+                chosen = self.last_suggestions[idx]
+                print(f"Asking: {chosen}")
+                return chosen
 
         return user_input
 
@@ -131,6 +199,7 @@ class ChatSession:
         self.pending_column = None
         self.pending_cat_file = None
         self.clarification_rounds = 0
+        self.last_suggestions = list(result.get("suggestions") or [])
         self.history.append(
             {
                 "question": query,
@@ -181,7 +250,7 @@ def main() -> None:
             print(f"\nError: {str(exc).splitlines()[0][:200]}")
         return
 
-    print("\nAsk-DB ready! Commands: /tables, /refresh, /sql, /trace, /new, /confirm, exit\n")
+    print("\nAsk-DB ready! Commands: /tables, /refresh, /sql, /trace, /new, /skip, /confirm, exit\n")
     session = ChatSession(targets=targets, show_sql=show_sql, force_refresh=args.refresh)
 
     while True:
