@@ -9,7 +9,7 @@ from sqlalchemy import MetaData, Table, inspect, select
 
 from agents.state import AgentState, Catalog, ColumnMeta, SqlCache, TableCatalog, TableSchema
 from db_utils import SYSTEM_TABLES, catalog_path, create_ro_engine, find_databases, get_llm, structured_llm
-from safety import is_sensitive_column, mask_error, redact_question_pii
+from safety import is_categorical_column, is_sensitive_column, mask_error, redact_question_pii
 
 
 class Column(BaseModel):
@@ -34,8 +34,10 @@ def read_schema(engine, schema_name: str | None = None) -> dict[str, TableSchema
     for table_name in insp.get_table_names(schema=schema_name):
         if table_name.startswith(SYSTEM_TABLES):
             continue
+        pk_cols = list(insp.get_pk_constraint(table_name, schema=schema_name).get("constrained_columns") or [])
         schema[table_name] = {
             "columns": {c["name"]: str(c["type"]) for c in insp.get_columns(table_name, schema=schema_name)},
+            "primary_keys": pk_cols,
             "foreign_keys": [
                 f"{fk['constrained_columns']} -> {fk['referred_table']}{fk['referred_columns']}"
                 for fk in insp.get_foreign_keys(table_name, schema=schema_name)
@@ -88,8 +90,10 @@ _SKIP_DISTINCT_TYPES = (
 
 
 def _should_scan_distinct(table_name: str, col_name: str, col_type: str) -> bool:
-    """Return True if a column is safe and appropriate for distinct-value scanning."""
+    """Return True only for safe, clearly categorical columns."""
     if is_sensitive_column(col_name, table_name=table_name):
+        return False
+    if not is_categorical_column(col_name):
         return False
     upper_type = (col_type or "").upper()
     return not any(skip in upper_type for skip in _SKIP_DISTINCT_TYPES)
@@ -145,7 +149,7 @@ def refresh_distinct_values(
         table_schema = entry.get("schema", {})
         distinct_map = read_distinct_values(engine, table_name, table_schema, schema_name)
         for col_name, col_meta in entry.get("columns", {}).items():
-            if is_sensitive_column(col_name, table_name=table_name):
+            if is_sensitive_column(col_name, table_name=table_name) or not is_categorical_column(col_name):
                 if "values" in col_meta:
                     del col_meta["values"]
                     changed = True
@@ -268,7 +272,7 @@ def profile(
 
         distinct_map = read_distinct_values(engine, table_name, table_schema, schema_name)
         for col_name, col_meta in updated_catalog[table_name].get("columns", {}).items():
-            if is_sensitive_column(col_name, table_name=table_name):
+            if is_sensitive_column(col_name, table_name=table_name) or not is_categorical_column(col_name):
                 col_meta.pop("values", None)
             elif col_name in distinct_map:
                 col_meta["values"] = distinct_map[col_name]
@@ -398,6 +402,7 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
                 "clarification": None,
                 "pending_column": None,
                 "sql_error": None,
+                "checker_flagged": False,
                 "retries": 0,
                 "check_retries": 0,
             }
@@ -410,6 +415,7 @@ def make_profiler_node(llm, engine, cat_file: Path, schema_name: str | None = No
             "refresh": False,
             "from_cache": False,
             "pending_column": None,
+            "checker_flagged": False,
         }
 
     return profiler_node

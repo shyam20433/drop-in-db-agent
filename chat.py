@@ -91,6 +91,7 @@ class ChatSession:
     pending_question: str | None = None
     pending_column: str | None = None
     pending_cat_file: Path | None = None
+    pending_meaning_confirm: dict | None = None
     clarification_rounds: int = 0
     last_cacheable: dict | None = None
     last_suggestions: list[str] = field(default_factory=list)
@@ -115,6 +116,7 @@ class ChatSession:
             self.pending_question = None
             self.pending_column = None
             self.pending_cat_file = None
+            self.pending_meaning_confirm = None
             self.clarification_rounds = 0
             self.last_cacheable = None
             self.last_suggestions = []
@@ -140,10 +142,26 @@ class ChatSession:
     def prepare_query(self, user_input: str) -> str:
         #  do the bot waiting for an answer for last question are is the user asking something brand new ???
     
-        """Resolve column confirmation or a single clarification round."""
+        """Resolve column confirmation (with explicit yes/no) or a single clarification round."""
         self.last_cacheable = None
+        lower_input = user_input.strip().lower()
+
+        if self.pending_meaning_confirm:
+            pending = self.pending_meaning_confirm
+            self.pending_meaning_confirm = None
+            if lower_input in {"y", "yes"}:
+                confirm_column_meaning(pending["cat_file"], pending["column"], pending["meaning"])
+                print(f"Saved meaning '{pending['meaning']}' for {pending['column']}.")
+                return pending["question"] or ""
+            if lower_input in {"n", "no", "cancel", "skip"}:
+                print(f"Cancelled saving meaning for {pending['column']}.")
+                return ""
+            if _looks_like_new_question(user_input):
+                return user_input
+            print(f"Cancelled saving meaning for {pending['column']}.")
+            return ""
+
         if self.pending_column:
-            lower_input = user_input.strip().lower()
             if lower_input in _SKIP_WORDS:
                 print(f"Skipped confirming {self.pending_column}.")
                 query = self.pending_question or user_input
@@ -157,13 +175,18 @@ class ChatSession:
                 self.pending_question = None
                 return user_input
             target_cat = self.pending_cat_file or self.targets[0].cat_file
-            confirm_column_meaning(target_cat, self.pending_column, user_input)
-            print(f"Saved meaning for {self.pending_column}.")
-            query = self.pending_question or user_input
+            meaning = user_input.strip()
+            self.pending_meaning_confirm = {
+                "cat_file": target_cat,
+                "column": self.pending_column,
+                "meaning": meaning,
+                "question": self.pending_question,
+            }
+            print(f"Save meaning '{meaning}' for '{self.pending_column}'? Reply 'yes' to save or 'no' to cancel.")
             self.pending_column = None
             self.pending_cat_file = None
             self.pending_question = None
-            return query
+            return ""
 
         if self.pending_question:
             query = f"{self.pending_question} (Clarification: {user_input})"
@@ -212,6 +235,8 @@ class ChatSession:
             len(self.targets) == 1
             and not result.get("from_cache")
             and not result.get("sql_error")
+            and not result.get("checker_flagged")
+            and result.get("row_count", 0) > 0
             and result.get("sql")
             and result.get("schema_hash")
             and not has_relative_or_hardcoded_date(query, result["sql"])
@@ -271,6 +296,8 @@ def main() -> None:
             continue
 
         query = session.prepare_query(user_input)
+        if not query:
+            continue
         try:
             result = ask_multi_db(
                 llm,

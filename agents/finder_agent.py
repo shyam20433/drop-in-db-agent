@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from agents.state import AgentState, Catalog, HistoryEntry
 from db_utils import structured_llm
-from safety import mask_error
+from safety import is_categorical_column, is_sensitive_column, mask_error
 
 
 class FinderResult(BaseModel):
@@ -117,15 +117,60 @@ _GENERIC_COLUMN_TOKENS = {
 }
 
 
+_UNCLEAR_MEANING_WORDS = {
+    "unknown",
+    "guess",
+    "unclear",
+    "unsure",
+    "maybe",
+    "possibly",
+    "probably",
+    "might",
+    "tbd",
+    "placeholder",
+    "mystery",
+    "cryptic",
+}
+
+
+def _has_clear_meaning(col_name: str, meaning: str) -> bool:
+    """Return True if the profiler's meaning is a clear, non-hedged description."""
+    text = (meaning or "").strip()
+    if not text:
+        return False
+    lower = text.lower()
+    if lower in {"n/a", "none", "null", "flag", "code", "step", "mode"}:
+        return False
+    if lower == col_name.lower() or lower == col_name.lower().replace("_", " "):
+        return False
+    words = re.findall(r"[a-z]+", lower)
+    if any(w in _UNCLEAR_MEANING_WORDS for w in words):
+        return False
+    return len(words) >= 3 or len(text) >= 15
+
+
 def _is_obvious_column(col_name: str, col_meta: dict) -> bool:
-    """Return True if a column's name or distinct values make its meaning self-evident."""
+    """Return True if a column's name, distinct values, or profiler guess make its meaning clear."""
     tokens = [t for t in re.findall(r"[a-z0-9]+", col_name.lower()) if t]
     if tokens and all(t in _OBVIOUS_COLUMN_WORDS for t in tokens):
         return True
     vals = col_meta.get("values") or []
     if len(vals) >= 2 and all(len(v) >= 3 and re.fullmatch(r"[A-Za-z_ ]+", v) for v in vals):
         return True
-    return False
+    return _has_clear_meaning(col_name, col_meta.get("meaning", ""))
+
+
+def _key_columns(table_meta: dict) -> set[str]:
+    """Return lowercase primary and foreign key column names from the table schema."""
+    schema = table_meta.get("schema") or {}
+    keys = {str(col).lower() for col in (schema.get("primary_keys") or [])}
+    for fk in schema.get("foreign_keys") or []:
+        left = str(fk).split("->", 1)[0]
+        for col in re.findall(r"'([^']+)'|\"([^\"]+)\"", left):
+            col_name = col[0] or col[1]
+            if col_name:
+                keys.add(col_name.lower())
+    return keys
 
 
 def catalog_summary(catalog: Catalog) -> str:
@@ -134,7 +179,11 @@ def catalog_summary(catalog: Catalog) -> str:
     for table, info in catalog.items():
         cols = []
         for cname, cmeta in info.get("columns", {}).items():
-            vals = cmeta.get("values")
+            vals = (
+                cmeta.get("values")
+                if not is_sensitive_column(cname, table_name=table) and is_categorical_column(cname)
+                else None
+            )
             vals_str = f" [values: {', '.join(vals)}]" if vals else ""
             flag = " [unsure]" if not cmeta.get("sure") and not cmeta.get("confirmed") else ""
             cols.append(f"{cname}{vals_str}{flag}")
@@ -152,7 +201,11 @@ def format_table_context(catalog: Catalog, tables: list[str], schema_name: str |
         fq_name = f"{schema_name}.{table}" if schema_name else table
         col_lines = []
         for col_name, col_meta in info.get("columns", {}).items():
-            vals = col_meta.get("values")
+            vals = (
+                col_meta.get("values")
+                if not is_sensitive_column(col_name, table_name=table) and is_categorical_column(col_name)
+                else None
+            )
             vals_str = f" [values: {', '.join(vals)}]" if vals else ""
             col_lines.append(
                 f"  - {col_name} ({col_meta.get('type', '')}): {col_meta.get('meaning', '')}{vals_str}"
@@ -180,17 +233,24 @@ def format_history(history: list[HistoryEntry]) -> str:
 
 
 def _find_relevant_unsure_column(question: str, catalog: Catalog, tables: list[str], hinted: list[str]) -> str | None:
-    """Return the first genuinely unclear 'table.column' that matters to the question."""
+    """Return the first genuinely unclear non-key 'table.column' that matters to the question."""
     for item in hinted:
         if "." in item:
             t, c = item.split(".", 1)
-            meta = catalog.get(t, {}).get("columns", {}).get(c, {})
+            table_meta = catalog.get(t, {})
+            if c.lower() in _key_columns(table_meta):
+                continue
+            meta = table_meta.get("columns", {}).get(c, {})
             if meta and not meta.get("sure") and not meta.get("confirmed") and not _is_obvious_column(c, meta):
                 return f"{t}.{c}"
 
     q_tokens = set(re.findall(r"[a-z0-9]+", question.lower())) - _GENERIC_COLUMN_TOKENS
     for t in tables:
-        for c, meta in catalog.get(t, {}).get("columns", {}).items():
+        table_meta = catalog.get(t, {})
+        keys = _key_columns(table_meta)
+        for c, meta in table_meta.get("columns", {}).items():
+            if c.lower() in keys:
+                continue
             if not meta.get("sure") and not meta.get("confirmed") and not _is_obvious_column(c, meta):
                 col_tokens = set(re.findall(r"[a-z0-9]+", c.lower())) - _GENERIC_COLUMN_TOKENS
                 if col_tokens & q_tokens:
@@ -209,6 +269,30 @@ def make_finder_node(llm, schema_name: str | None = None):
                 "clarification": "No tables were found in the database catalog.",
                 "selected_tables": [],
                 "table_context": "",
+            }
+
+        # Single-table DB: no Finder LLM call needed
+        if len(catalog) == 1:
+            sole_table = next(iter(catalog.keys()))
+            unsure_col = _find_relevant_unsure_column(state["question"], catalog, [sole_table], [])
+            if unsure_col:
+                tbl, col = unsure_col.split(".", 1)
+                guess = catalog[tbl]["columns"][col].get("meaning", "unknown")
+                return {
+                    "clarification": f"Before I query, what does '{unsure_col}' mean? (current guess: '{guess}')",
+                    "pending_column": unsure_col,
+                    "selected_tables": [sole_table],
+                    "table_context": "",
+                }
+            return {
+                "clarification": None,
+                "pending_column": None,
+                "selected_tables": [sole_table],
+                "table_context": format_table_context(catalog, [sole_table], schema_name),
+                "sql": None,
+                "sql_error": None,
+                "retries": 0,
+                "check_retries": 0,
             }
 
         prompt = (

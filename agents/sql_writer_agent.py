@@ -92,6 +92,8 @@ def make_sql_writer_node(llm, dialect: str):
             "FROM orders GROUP BY restaurant_id, LOWER(order_status)).\n"
             "- For string filters, use portable case-insensitive matching: LOWER(col) = LOWER('value') or LOWER(col) LIKE LOWER('%value%').\n"
             "- When a column lists [values: ...], ALWAYS filter using the exact real values listed. Map plain user terms (e.g. 'active') to the clearly matching value (e.g. 'ENABLED') when unambiguous; never guess coded values.\n"
+            "- When asked for metrics 'per <col>' or 'by <col>' (e.g. 'per category name', 'by city'), GROUP BY that exact column — do NOT add an extra id column to GROUP BY unless the user asks for separate rows per entity ID.\n"
+            "- Do NOT add unrequested status/active/enabled/is_available filters (e.g. WHERE status = 'ENABLED') unless the user explicitly asks to filter by status or availability.\n"
             f"- Use valid {dialect} SQL syntax.\n"
             "- Limit large row-level outputs (e.g. LIMIT 100) unless aggregating with COUNT/SUM/AVG.\n"
             "- Never use INSERT, UPDATE, DELETE, DROP, SELECT INTO, or multiple statements.\n"

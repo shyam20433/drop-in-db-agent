@@ -1423,3 +1423,327 @@ def test_three_sample_databases_distinct_values_and_confirmed_per_db(tmp_path):
         saved = json.loads(cat_file.read_text())
         assert saved[tbl_name]["columns"][col_name]["confirmed"] is True
         assert saved[tbl_name]["columns"][col_name]["meaning"] == f"Custom meaning for {db_name}"
+
+
+# ---------------------------------------------------------------------------
+# 11. TDD Failing Tests: Categorical Distinct Values & Sensitive Names,
+#     Schema PK/FK Skip, Confirm Meaning With "yes", No Cache Empty/Flagged
+# ---------------------------------------------------------------------------
+
+def test_distinct_values_only_categorical_and_new_sensitive_columns(tmp_path):
+    from safety import is_sensitive_column
+
+    for col in ("owner", "contact_person", "account_number", "nickname", "upi_id"):
+        assert is_sensitive_column(col) is True, f"{col} must be treated as sensitive"
+
+    db_file = tmp_path / "cat_only.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(
+            text(
+                "CREATE TABLE vendors ("
+                "id INT, status TEXT, vendor_type TEXT, category TEXT, role TEXT, "
+                "owner TEXT, contact_person TEXT, account_number TEXT, nickname TEXT, upi_id TEXT, city TEXT)"
+            )
+        )
+        con.execute(
+            text(
+                "INSERT INTO vendors VALUES "
+                "(1, 'ACTIVE', 'FOOD', 'CAFE', 'ADMIN', 'Ravi', 'Sita', '1234567890', 'Rav', 'ravi@upi', 'Chennai')"
+            )
+        )
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    cat_file = tmp_path / "cat.json"
+
+    class SimpleLLM:
+        def invoke(_, prompt):
+            return TableInfo(
+                description="Vendors",
+                columns=[
+                    Column(name=c, meaning=c, sure=True)
+                    for c in (
+                        "id", "status", "vendor_type", "category", "role",
+                        "owner", "contact_person", "account_number", "nickname", "upi_id", "city",
+                    )
+                ],
+            )
+
+    cat = profile(ro, SimpleLLM(), cat_file)
+    ro.dispose()
+    cols = cat["vendors"]["columns"]
+    for allowed in ("status", "vendor_type", "category", "role"):
+        assert "values" in cols[allowed], f"Categorical column {allowed} should store values"
+    for blocked in ("owner", "contact_person", "account_number", "nickname", "upi_id", "city"):
+        assert "values" not in cols[blocked], f"Non-categorical/sensitive column {blocked} must NOT store values"
+
+
+def test_never_ask_about_primary_or_foreign_key_columns_from_schema(tmp_path):
+    from agents.finder_agent import _find_relevant_unsure_column
+    from agents.profiler_agent import read_schema
+
+    db_file = tmp_path / "keys.db"
+    rw = create_engine(f"sqlite:///{db_file.as_posix()}")
+    with rw.begin() as con:
+        con.execute(text("CREATE TABLE orgs (org_pk TEXT PRIMARY KEY)"))
+        con.execute(
+            text(
+                "CREATE TABLE invoices ("
+                "inv_pk TEXT PRIMARY KEY, "
+                "org_ref TEXT REFERENCES orgs(org_pk), "
+                "zqx_mode TEXT)"
+            )
+        )
+    rw.dispose()
+
+    ro = create_ro_engine(f"sqlite:///{db_file.as_posix()}")
+    schema = read_schema(ro)
+    ro.dispose()
+
+    catalog = {
+        "invoices": {
+            "description": "Invoices",
+            "columns": {
+                "inv_pk": {"type": "TEXT", "meaning": "unknown", "sure": False, "confirmed": False},
+                "org_ref": {"type": "TEXT", "meaning": "unknown", "sure": False, "confirmed": False},
+                "zqx_mode": {"type": "TEXT", "meaning": "unknown", "sure": False, "confirmed": False},
+            },
+            "schema": schema["invoices"],
+        }
+    }
+
+    # PK and FK must NEVER be asked about even when hinted by Finder LLM or matched by name
+    assert _find_relevant_unsure_column("show inv_pk", catalog, ["invoices"], ["invoices.inv_pk"]) is None
+    assert _find_relevant_unsure_column("show org_ref", catalog, ["invoices"], ["invoices.org_ref"]) is None
+    # Non-key cryptic column MUST still be asked
+    assert _find_relevant_unsure_column("show zqx_mode", catalog, ["invoices"], []) == "invoices.zqx_mode"
+
+
+def test_save_column_meaning_only_after_yes_confirmation(tmp_path, capsys):
+    import json
+    from chat import ChatSession
+
+    cat_file = tmp_path / "catalog_confirm.json"
+    cat_file.write_text(
+        json.dumps({
+            "records": {
+                "description": "R",
+                "columns": {"zqx": {"type": "TEXT", "meaning": "guess", "sure": False, "confirmed": False}},
+                "schema": {"columns": {"zqx": "TEXT"}, "foreign_keys": []},
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    session = ChatSession(targets=[])
+    session.pending_question = "show zqx"
+    session.pending_column = "records.zqx"
+    session.pending_cat_file = cat_file
+
+    # Step 1: User proposes a meaning -> must NOT save immediately; must show it and ask for "yes"
+    out = session.prepare_query("delivery mode")
+    prompt_out = capsys.readouterr().out.lower()
+    assert out == ""
+    assert "delivery mode" in prompt_out and "yes" in prompt_out
+    assert json.loads(cat_file.read_text())["records"]["columns"]["zqx"]["confirmed"] is False
+
+    # Step 2: Saying "no" cancels without saving
+    out_no = session.prepare_query("no")
+    assert out_no == ""
+    assert json.loads(cat_file.read_text())["records"]["columns"]["zqx"]["confirmed"] is False
+
+    # Step 3: Propose again, then reply "yes" -> NOW it saves and returns the original question
+    session.pending_question = "show zqx"
+    session.pending_column = "records.zqx"
+    session.pending_cat_file = cat_file
+    assert session.prepare_query("delivery mode") == ""
+    out_yes = session.prepare_query("yes")
+    assert out_yes == "show zqx"
+    saved = json.loads(cat_file.read_text())["records"]["columns"]["zqx"]
+    assert saved["confirmed"] is True
+    assert saved["meaning"] == "delivery mode"
+
+
+def test_never_offer_to_cache_empty_or_checker_flagged_result(tmp_path):
+    from agents.router_agent import DatabaseTarget
+    from chat import ChatSession
+
+    target = DatabaseTarget(
+        name="demo",
+        engine=None,
+        schema=None,
+        cat_file=tmp_path / "catalog_demo.json",
+        cache_file=tmp_path / "sql_cache_demo.json",
+        app=None,
+    )
+    session = ChatSession(targets=[target])
+
+    # Empty result -> must NOT offer to cache
+    session.record_turn_result(
+        "list orders",
+        {
+            "selected_tables": ["orders"],
+            "sql": "SELECT id FROM orders",
+            "row_count": 0,
+            "schema_hash": "abc123",
+            "from_cache": False,
+        },
+    )
+    assert session.last_cacheable is None
+
+    # Checker-flagged result (even with rows) -> must NOT offer to cache
+    session.record_turn_result(
+        "total revenue",
+        {
+            "selected_tables": ["orders"],
+            "sql": "SELECT SUM(total_amount) FROM orders",
+            "row_count": 5,
+            "schema_hash": "abc123",
+            "from_cache": False,
+            "checker_flagged": True,
+        },
+    )
+    assert session.last_cacheable is None
+
+    # Normal non-empty unflagged result -> SHOULD offer to cache
+    session.record_turn_result(
+        "count orders",
+        {
+            "selected_tables": ["orders"],
+            "sql": "SELECT COUNT(*) FROM orders",
+            "row_count": 1,
+            "schema_hash": "abc123",
+            "from_cache": False,
+            "checker_flagged": False,
+        },
+    )
+    assert session.last_cacheable is not None
+
+
+# ---------------------------------------------------------------------------
+# 12. TDD Failing Tests: Clear Profiler Guesses, GROUP BY name,
+#     No Unrequested Status Filters, Flexible Eval Match, Rate-Limit Timing
+# ---------------------------------------------------------------------------
+
+def test_do_not_ask_when_profiler_guess_is_clear():
+    from agents.finder_agent import _find_relevant_unsure_column
+
+    catalog = {
+        "restaurants": {
+            "description": "Restaurants",
+            "columns": {
+                "delivery_radius": {
+                    "type": "NUMERIC",
+                    "meaning": "Maximum delivery distance in kilometres",
+                    "sure": False,
+                    "confirmed": False,
+                },
+                "zqx_mode": {
+                    "type": "TEXT",
+                    "meaning": "unknown",
+                    "sure": False,
+                    "confirmed": False,
+                },
+            },
+            "schema": {"columns": {"delivery_radius": "NUMERIC", "zqx_mode": "TEXT"}, "foreign_keys": []},
+        }
+    }
+
+    # Clear profiler guess like delivery_radius must NOT trigger a question
+    assert _find_relevant_unsure_column(
+        "what is the average delivery_radius?",
+        catalog,
+        ["restaurants"],
+        ["restaurants.delivery_radius"],
+    ) is None
+    # Truly unclear column MUST still trigger a question
+    assert _find_relevant_unsure_column(
+        "filter by zqx_mode",
+        catalog,
+        ["restaurants"],
+        ["restaurants.zqx_mode"],
+    ) == "restaurants.zqx_mode"
+
+
+def test_sql_writer_prompt_groups_by_name_and_avoids_unrequested_status_filter():
+    from agents.sql_writer_agent import SQLResult, make_sql_writer_node
+
+    captured = []
+
+    class SpyLLM:
+        def with_structured_output(self, schema):
+            class Runner:
+                def invoke(_, prompt):
+                    captured.append(prompt)
+                    return SQLResult(sql="SELECT c.name, COUNT(*) AS cnt FROM categories c GROUP BY c.name")
+            return Runner()
+
+    node = make_sql_writer_node(SpyLLM(), "postgresql")
+    node({
+        "question": "List menu item count per category name",
+        "table_context": "Table: categories\nColumns:\n  - id (UUID): id\n  - name (TEXT): name\n  - status (TEXT): status [values: ENABLED]",
+        "history": [],
+        "sql_error": None,
+    })
+
+    prompt_lower = captured[0].lower()
+    assert "group by" in prompt_lower and "name" in prompt_lower
+    assert "not" in prompt_lower and "status" in prompt_lower and "filter" in prompt_lower
+
+
+def test_eval_rows_match_allows_extra_cols_order_and_tolerance():
+    from tests.eval_restaurant_live import _rows_match
+
+    # Extra ID column, different column order, small numeric tolerance -> PASS
+    actual = [
+        {"id": "u1", "cnt": 1, "name": "Biryani", "avg_val": 9.862},
+        {"id": "u2", "cnt": 8, "name": "Event Mains", "avg_val": 16.875},
+    ]
+    expected = [
+        ("Event Mains", 8, 16.88),
+        ("Biryani", 1, 9.86),
+    ]
+    assert _rows_match(actual, expected) is True
+
+    # Wrong row count -> FAIL
+    assert _rows_match(actual[:1], expected) is False
+
+    # Wrong numeric value beyond tolerance -> FAIL
+    assert _rows_match([{"id": "u1", "name": "Biryani", "cnt": 2, "avg_val": 9.86}], [("Biryani", 1, 9.86)]) is False
+
+    # Wrong string value -> FAIL
+    assert _rows_match([{"id": "u1", "name": "Pizza", "cnt": 1, "avg_val": 9.86}], [("Biryani", 1, 9.86)]) is False
+
+
+def test_rate_limit_wait_tracked_separately(monkeypatch):
+    import db_utils
+
+    db_utils.reset_rate_limit_wait_seconds()
+    assert db_utils.get_rate_limit_wait_seconds() == 0.0
+
+    # Simulate a 429 error with Retry-After header inside structured_llm
+    sleeps = []
+    monkeypatch.setattr(db_utils.time, "sleep", lambda s: sleeps.append(s))
+
+    attempts = {"n": 0}
+
+    class Flaky429Primary:
+        def invoke(_, _prompt):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("Error code: 429 - Rate limit reached. Please try again in 2.5s.")
+            return SimpleNamespace(sql="SELECT 1")
+
+    class FakeLLM:
+        def with_structured_output(self, _schema):
+            return Flaky429Primary()
+
+    class FakeSchema:
+        model_fields = {"sql": None}
+
+    runner = db_utils.structured_llm(FakeLLM(), FakeSchema)
+    res = runner.invoke("test")
+    assert res.sql == "SELECT 1"
+    assert sleeps and sleeps[0] >= 2.5
+    assert db_utils.get_rate_limit_wait_seconds() >= 2.5

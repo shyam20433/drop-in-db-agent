@@ -33,7 +33,7 @@ def build_workflow(
     def route_after_execute(state: AgentState) -> str:
         if state.get("sql_error"):
             return "sql_writer" if state.get("retries", 0) < MAX_RETRIES else "explainer"
-        return "result_checker"
+        return "explainer" if state.get("from_cache") else "result_checker"
 
     def route_after_check(state: AgentState) -> str:
         return "sql_writer" if state.get("sql_error") else "explainer"

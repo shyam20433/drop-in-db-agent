@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import time
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
@@ -358,20 +359,67 @@ def get_llm():
     return ChatOllama(model=model, temperature=0)
 
 
+_rate_limit_wait_seconds = 0.0
+_RETRY_AFTER_RE = re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)?", re.I)
+
+
+def reset_rate_limit_wait_seconds() -> None:
+    """Reset the accumulated rate-limit wait counter."""
+    global _rate_limit_wait_seconds
+    _rate_limit_wait_seconds = 0.0
+
+
+def get_rate_limit_wait_seconds() -> float:
+    """Return total seconds spent sleeping on HTTP 429 rate limits."""
+    return _rate_limit_wait_seconds
+
+
+def _extract_retry_after(err_text: str) -> float:
+    """Parse a retry delay (in seconds) from a 429 error message, defaulting to 5.0s."""
+    match = _RETRY_AFTER_RE.search(err_text or "")
+    if not match:
+        return 5.0
+    delay = float(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    if unit == "ms":
+        delay /= 1000.0
+    return min(max(delay, 0.1), 60.0)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Return True if an exception represents an HTTP 429 / rate limit error."""
+    msg = str(exc).lower()
+    return "429" in msg or "rate limit" in msg or "rate_limit" in msg
+
+
 def structured_llm(llm, schema):
-    """Wrap with_structured_output with a json_mode fallback for Groq tool-name prefix quirks."""
+    """Wrap with_structured_output with 429 wait tracking and a json_mode fallback for Groq quirks."""
     primary = llm.with_structured_output(schema)
+
+    def _call_with_wait(fn, prompt: str):
+        global _rate_limit_wait_seconds
+        for attempt in range(4):
+            try:
+                return fn(prompt)
+            except Exception as exc:
+                if _is_rate_limit_error(exc) and attempt < 3:
+                    wait_s = _extract_retry_after(str(exc))
+                    time.sleep(wait_s)
+                    _rate_limit_wait_seconds += wait_s
+                    continue
+                raise
 
     class _Runner:
         def invoke(_, prompt: str):
             try:
-                return primary.invoke(prompt)
-            except Exception:
-                if type(llm).__name__ == "ChatGroq":
+                return _call_with_wait(primary.invoke, prompt)
+            except Exception as exc:
+                if type(llm).__name__ == "ChatGroq" and not _is_rate_limit_error(exc):
                     fallback = llm.with_structured_output(schema, method="json_mode")
                     fields = ", ".join(schema.model_fields.keys())
-                    return fallback.invoke(
-                        f"{prompt}\n\nRespond ONLY with a valid JSON object containing keys: {fields}."
+                    return _call_with_wait(
+                        fallback.invoke,
+                        f"{prompt}\n\nRespond ONLY with a valid JSON object containing keys: {fields}.",
                     )
                 raise
 

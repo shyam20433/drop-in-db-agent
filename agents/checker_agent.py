@@ -124,6 +124,21 @@ def check_result_heuristics(
     return None
 
 
+def _needs_llm_check(sql: str, row_count: int, dialect: str | None = None) -> bool:
+    """Return True only when a query looks risky enough to justify a Result Checker LLM call."""
+    if row_count == 0:
+        return True
+    try:
+        stmt = sqlglot.parse_one(sql, read=sg_dialect(dialect))
+    except Exception:
+        return True
+    if stmt.find(exp.Where) is not None:
+        return True
+    if stmt.find(exp.Join) is not None and (stmt.find(exp.Sum) is not None or stmt.find(exp.Avg) is not None):
+        return True
+    return False
+
+
 def make_result_checker_node(llm, dialect: str):
     """Create the LangGraph Result Checker node."""
     checker_llm = structured_llm(llm, ResultCheckResult)
@@ -138,8 +153,12 @@ def make_result_checker_node(llm, dialect: str):
         if heuristic_issue:
             return {
                 "sql_error": heuristic_issue,
+                "checker_flagged": True,
                 "check_retries": state.get("check_retries", 0) + 1,
             }
+
+        if not _needs_llm_check(sql, row_count, dialect):
+            return {}
 
         try:
             masked_sql = mask_sql_literals(sql, dialect)
@@ -161,6 +180,7 @@ def make_result_checker_node(llm, dialect: str):
             if check is not None and not check.ok:
                 return {
                     "sql_error": check.issue or "Result check flagged a potential query issue.",
+                    "checker_flagged": True,
                     "check_retries": state.get("check_retries", 0) + 1,
                 }
         except Exception:

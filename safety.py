@@ -60,6 +60,13 @@ PII_WORDS = {
     "customername",
     "firstname",
     "lastname",
+    "owner",
+    "owners",
+    "nickname",
+    "nicknames",
+    "contactperson",
+    "accountnumber",
+    "upi",
 }
 PII_COMPOUNDS = {
     ("customer", "name"),
@@ -69,7 +76,11 @@ PII_COMPOUNDS = {
     ("last", "name"),
     ("card", "number"),
     ("pan", "number"),
+    ("contact", "person"),
+    ("account", "number"),
+    ("upi", "id"),
 }
+CATEGORICAL_TOKENS = {"status", "type", "category", "role", "state", "flag", "code"}
 PEOPLE_TABLES = {
     "user",
     "users",
@@ -223,6 +234,12 @@ def is_pii_column(name: str, table_name: str | None = None) -> bool:
 def is_sensitive_column(name: str, table_name: str | None = None) -> bool:
     """Return True if column is either a secret or PII."""
     return is_secret_column(name) or is_pii_column(name, table_name=table_name)
+
+
+def is_categorical_column(name: str) -> bool:
+    """Return True if column name clearly denotes a categorical/enum field."""
+    tokens = _tokenize_column(name)
+    return any(t in CATEGORICAL_TOKENS for t in tokens)
 
 
 def redact_question_pii(question: str, known_pii: list[str] | None = None) -> tuple[str, dict[str, str]]:

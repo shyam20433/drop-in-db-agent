@@ -21,6 +21,7 @@ class TableSchema(TypedDict):
 
     columns: dict[str, str]
     foreign_keys: list[str]
+    primary_keys: NotRequired[list[str]]
 
 
 class TableCatalog(TypedDict):
@@ -76,6 +77,7 @@ class AgentState(TypedDict):
     sql: str | None
     from_cache: bool
     sql_error: str | None
+    checker_flagged: NotRequired[bool]
     retries: int
     check_retries: int
     columns: list[str]
